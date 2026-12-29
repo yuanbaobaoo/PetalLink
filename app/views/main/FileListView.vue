@@ -9,7 +9,7 @@ import { useFolderSyncStore } from "@/stores/folderSync";
 import { useTransferStore } from "@/stores/transfer";
 import { FOLDER_SYNC_JOB_STATE } from "@/api/folderSync";
 import { commands } from "@/api/generated";
-import type { DriveFile, FreeableItem } from "@/api/generated";
+import type { AlignOutcome, DriveFile, FreeableItem } from "@/api/generated";
 import * as driveApi from "@/api/drive";
 import {
   MateIcon, MateCheckbox, MateButton, MateDialog, MateTextField,
@@ -38,6 +38,17 @@ const SYNC_STATUS_SYNCING = "正在同步";
 const SYNC_STATUS_VERIFYING = "正在确认结果";
 // 同步状态文案：该路径最近一次同步失败
 const SYNC_STATUS_FAILED = "同步失败";
+
+// 已有本地修改的文件必须直接打开，不能当作占位符。
+const MODIFIED_STATUS = "modified";
+// 对齐反馈只反映后端已经完成的步骤。
+const ALIGN_FEEDBACK: Record<AlignOutcome, string> = {
+  current: "本地与云端已一致",
+  upload_queued: "已加入上传队列",
+  download_queued: "已加入下载队列",
+  conflict_saved: "检测到双端修改，已保留冲突副本",
+  busy: "已有任务正在处理该文件",
+};
 
 // 文件浏览器 store
 const browser = useFileBrowserStore();
@@ -181,7 +192,7 @@ const freeUpConfirmLoading = ref(false);
 // 释放空间预览候选项总字节数
 const freeUpTotalBytes = computed(() => freeUpPreviewItems.value.reduce((sum, it) => sum + it.size, 0));
 
-// 批量文件同步状态缓存（fileId → 六态之一：folder/synced/placeholder/not_synced/syncing/verifying/failed）
+// 批量文件同步状态缓存（fileId → folder/synced/modified/placeholder/not_synced/syncing/verifying/failed）
 const fileStatuses = ref<Record<string, string>>({});
 
 // 外部文件拖入列表区域的高亮态
@@ -528,6 +539,7 @@ function relPathOf(f: DriveFile): string {
 
 // 状态到展示三元组的唯一映射：图标 / 文案 / 配色类名。
 const SYNC_STATUS_VIEW: Record<string, { icon: string; text: string; className: string }> = {
+  modified: { icon: "alert", text: "本地修改待同步", className: "is-verifying" },
   synced: { icon: "local", text: SYNC_STATUS_SYNCED_LOCAL, className: "is-synced-local" },
   placeholder: { icon: "cloud", text: SYNC_STATUS_PLACEHOLDER, className: "is-placeholder" },
   folder: { icon: "folder", text: SYNC_STATUS_FOLDER, className: "is-folder-status" },
@@ -598,9 +610,9 @@ async function handleOpenLocalItem(f: DriveFile): Promise<void> {
       if (!sync.usesVirtualDrive && !driveApi.isFolder(f)) {
         // 不依赖可能过期的列表缓存；打开前重新读取磁盘上的真实状态。
         const status = await commands.syncCheckFileLocalStatus(f.id);
-        if (status !== "synced") {
+        if (status !== "synced" && status !== MODIFIED_STATUS) {
           // 文件尚未落地时先完成下载；失败则不得继续打开空占位文件。
-          const downloaded = await handleSyncFile(f, false);
+          const downloaded = await downloadForOpen(f);
           if (!downloaded) return;
         }
       }
@@ -636,7 +648,7 @@ async function handleRevealLocalItem(f: DriveFile): Promise<void> {
 }
 
 /**
- * 同步该目录/文件：文件夹→递归同步子树，文件→downloadOnDemand
+ * 对齐单文件或目录，最终方向由后端比较三方版本决定。
  *
  * @param f - 文件对象
  */
@@ -645,11 +657,17 @@ async function handleSyncItem(f: DriveFile): Promise<void> {
     closeMenu();
     if (!fileOp.guard({ requireMount: true })) return;
     if (driveApi.isFolder(f)) {
-      // 文件夹：递归同步子树（下载缺失 + 上传本地独有 + 建目录），进度弹窗
+      // 目录异步规划，由任务队列展示进度。
       await doSyncFolder(f);
     } else {
-      // 文件：按需下载到镜像目录
-      await handleSyncFile(f);
+      try {
+        // 只传挂载相对路径，避免把真实本地文件交给按需下载。
+        const outcome = await commands.syncAlignFile(f.id, relPathOf(f));
+        showToast(ALIGN_FEEDBACK[outcome] + "「" + f.name + "」");
+        await refreshBatchStatus();
+      } catch (error) {
+        showToast("对齐失败：" + extractErrorMessage(error), { variant: "error" });
+      }
     }
   });
 }
@@ -679,13 +697,12 @@ async function doSyncFolder(f: DriveFile): Promise<void> {
 }
 
 /**
- * 同步单个文件：下载到本地镜像目录
+ * 等待占位内容落盘，确保随后可以直接打开。
  *
  * @param f - 文件对象
- * @param notifySuccess - 下载成功后是否显示“已同步”提示；下载后立即打开时无需重复提示
  * @returns 是否成功完成下载
  */
-async function handleSyncFile(f: DriveFile, notifySuccess = true): Promise<boolean> {
+async function downloadForOpen(f: DriveFile): Promise<boolean> {
   if (driveApi.isFolder(f)) return false;
   if (!fileOp.guard({ requireMount: true })) return false;
   // 文件在挂载目录中的安全目标路径。
@@ -705,7 +722,6 @@ async function handleSyncFile(f: DriveFile, notifySuccess = true): Promise<boole
       void refreshBatchStatus();
       return false;
     }
-    if (notifySuccess) showToast(`已同步「${f.name}」`);
     // 下载完成后磁盘 xattr 已变（state=downloaded），重新拉批量状态刷新图标（云端→已同步）
     void refreshBatchStatus();
     return true;
@@ -831,6 +847,8 @@ async function handleDelete(f: DriveFile): Promise<void> {
   let content: string;
   if (isFolder) {
     content = `确定删除文件夹「${f.name}」吗？删除后进入回收站。`;
+  } else if (localStatus === MODIFIED_STATUS) {
+    content = "该文件有未同步的本地修改。删除将影响本地与云端，确定继续吗？";
   } else if (localStatus === "synced") {
     content = `确定删除「${f.name}」吗？\n\n⚠️ 此文件已双端对齐到本地，删除后云端和本地文件将同时被移除。删除后进入回收站，可从回收站恢复。`;
   } else {
@@ -929,13 +947,13 @@ async function handleBulkDelete(): Promise<void> {
     let syncedCount = 0;
     if (sync.mountConfigured) {
       for (const id of checked.value) {
-        if (fileStatuses.value[id] === "synced") syncedCount++;
+        if (fileStatuses.value[id] === "synced" || fileStatuses.value[id] === MODIFIED_STATUS) syncedCount++;
       }
     }
     // 根据已同步项目数量补充双端删除风险。
     let content = `确定删除选中的 ${checked.value.size} 项吗？删除后进入回收站。`;
     if (syncedCount > 0) {
-      content = `确定删除选中的 ${checked.value.size} 项吗？\n\n⚠️ 其中 ${syncedCount} 项已双端对齐到本地，删除后云端和本地文件将同时被移除。删除后进入回收站，可从回收站恢复。`;
+      content = `确定删除选中的 ${checked.value.size} 项吗？\n\n⚠️ 其中 ${syncedCount} 项有本地文件，可能包含未上传的修改，删除后云端和本地文件将同时被移除。删除后进入回收站，可从回收站恢复。`;
     }
     // 用户确认结果。
     const ok = await confirmDialog({

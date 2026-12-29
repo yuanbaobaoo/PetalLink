@@ -256,6 +256,13 @@ impl SyncEngine {
                     // 由下一次触发（定时刷新/事件）把恢复出的请求位一起消费。
                 } else {
                     self.cycle.complete(cycle_sequence, Some(&error));
+                    // 延迟启动的首次周期也必须有明确的失败出口。
+                    if request.contains(CycleRequest::STARTUP)
+                        && self.is_online()
+                        && self.started.load(Ordering::Acquire)
+                    {
+                        self.fail_service(error.to_string());
+                    }
                 }
                 self.restore_idle_runtime_after_error();
                 return Err(error);
@@ -358,6 +365,8 @@ impl SyncEngine {
                 return Ok(());
             }
 
+            // 在路径恢复、旧任务重放和基线修复之前封锁身份异常的子树。
+            let isolated = self.refresh_directory_identities().await?;
             // 保存了远端结果 ID 的 RestartRequired 仍有重复写风险，必须先恢复为核验态。
             if let Some(task_runner) = &self.task_runner {
                 let promoted = task_runner.promote_ambiguous_restarts()?;
@@ -391,7 +400,7 @@ impl SyncEngine {
                     },
                 )
             };
-            let blocked_path_changes = match path_recovery {
+            let mut blocked_path_changes = match path_recovery {
                 Ok(summary) => {
                     if summary.rekeyed_roots > 0 {
                         tracing::info!(
@@ -415,12 +424,14 @@ impl SyncEngine {
                 }
             };
             self.ensure_cycle_active()?;
+            blocked_path_changes.extend(isolated);
             self.purge_deleted_tombstones_if_trusted(&blocked_path_changes)?;
 
             let mut completed_recoveries = 0usize;
-            if request.contains(CycleRequest::STARTUP) {
+            let startup = request.contains(CycleRequest::STARTUP);
+            if startup || !self.deferred_startup_tasks.lock().is_empty() {
                 self.ensure_cycle_active()?;
-                let summary = self.recover_interrupted_transfers().await;
+                let summary = self.recover_interrupted_transfers(startup).await?;
                 completed_recoveries += summary.completed;
                 self.commit_recovery_checkpoint(&summary.recovered_cloud_files)?;
                 // 恢复只做准入：待执行任务并发投递，周期不再逐条上传。
@@ -504,8 +515,11 @@ impl SyncEngine {
                 self.recompute_and_broadcast_state()?;
             }
             self.ensure_cycle_active()?;
-            self.run_sync_cycle_inner(triggered_by, &blocked_path_changes)
-                .await
+            self.run_sync_cycle_inner(triggered_by, &blocked_path_changes).await?;
+            if request.contains(CycleRequest::STARTUP) && self.started.load(Ordering::Acquire) {
+                self.publish_ready()?;
+            }
+            Ok(())
         }
         .await;
         let needs_idle_restore = {
@@ -591,9 +605,9 @@ impl SyncEngine {
             )?;
             // 孤儿任务回收依赖可信云树判定「云端无同路径对象」，与失败复核同守卫。
             let stale_cancelled = match &self.task_runner {
-                Some(task_runner) => {
-                    task_runner.cancel_orphaned_restart_tasks(&|path| cloud.contains_key(path))?
-                }
+                Some(task_runner) => task_runner.cancel_orphaned_restart_tasks(&|path| {
+                    self.check_path_allowed(path).is_err() || cloud.contains_key(path)
+                })?,
                 None => 0,
             };
             db = self.load_db_snapshot()?;
@@ -602,8 +616,7 @@ impl SyncEngine {
                 || reconciliation.purged > 0
                 || stale_cancelled > 0
                 || resolved_conflicts > 0
-                || reconciliation.remaining_failed > 0
-                || !blocked_path_changes.is_empty();
+                || reconciliation.remaining_failed > 0;
             if sweep_changed {
                 tracing::info!(
                     healed = reconciliation.healed,
@@ -888,126 +901,9 @@ impl SyncEngine {
 }
 
 /// 覆盖运行周期阶段不会在规划或本地物化期间回落为空闲的核心合同。
+/// 验证 cycle 模块的私有合同。
 #[cfg(test)]
-mod phase_tests {
-    use super::*;
-
-    /// 首次同步必须从启动阶段连续进入规划阶段。
-    #[test]
-    fn startup_phase_remains_active_during_planning() {
-        assert_eq!(
-            active_phase_for_trigger("startup-resume"),
-            SYNC_PHASE_SYNCING_STARTUP
-        );
-        assert_eq!(
-            planning_phase_for_trigger("startup-resume"),
-            SYNC_PHASE_PLANNING_STARTUP
-        );
-    }
-
-    /// 所有非启动触发器也必须映射到非空活动阶段和通用规划阶段。
-    #[test]
-    fn non_startup_triggers_remain_active_during_planning() {
-        for triggered_by in [
-            "auto-cloud-refresh",
-            "network-recovery",
-            "local-watcher",
-            "manual-refresh",
-            "retry-failed",
-        ] {
-            assert!(!active_phase_for_trigger(triggered_by).is_empty());
-            assert_eq!(
-                planning_phase_for_trigger(triggered_by),
-                SYNC_PHASE_PLANNING_SYNC
-            );
-        }
-    }
-
-    /// 云端文件与目录动作必须使用本地物化阶段。
-    #[test]
-    fn cloud_only_actions_use_materializing_phase() {
-        let action = SyncAction {
-            action_type: SyncActionType::CreatePlaceholder,
-            relative_path: Some("cloud.txt".to_string()),
-            file_id: Some("file-id".to_string()),
-            parent_file_id: None,
-            local_path: None,
-            cloud_file: None,
-            reason: None,
-        };
-
-        assert_eq!(
-            execution_phase_for_actions(&[action]),
-            SYNC_PHASE_MATERIALIZING_LOCAL
-        );
-    }
-
-    /// 不包含本地树物化的动作必须使用通用执行阶段。
-    #[test]
-    fn transfer_actions_use_generic_execution_phase() {
-        let action = SyncAction {
-            action_type: SyncActionType::Upload,
-            relative_path: Some("local.txt".to_string()),
-            file_id: None,
-            parent_file_id: None,
-            local_path: Some("/mount/local.txt".to_string()),
-            cloud_file: None,
-            reason: None,
-        };
-
-        assert_eq!(
-            execution_phase_for_actions(&[action]),
-            SYNC_PHASE_EXECUTING_ACTIONS
-        );
-    }
-
-    /// 云端目录物化属于本地树创建，本地新目录上传不属于。
-    #[test]
-    fn create_folder_phase_depends_on_cloud_origin() {
-        let mut cloud_folder = test_action(SyncActionType::CreateFolder);
-        cloud_folder.cloud_file = Some(crate::drive::models::DriveFile {
-            id: "folder-id".to_string(),
-            name: "cloud-folder".to_string(),
-            mime_type: Some("application/vnd.huawei-apps.folder".to_string()),
-            ..Default::default()
-        });
-        let local_folder = test_action(SyncActionType::CreateFolder);
-
-        assert_eq!(
-            execution_phase_for_actions(&[cloud_folder]),
-            SYNC_PHASE_MATERIALIZING_LOCAL
-        );
-        assert_eq!(
-            execution_phase_for_actions(&[local_folder]),
-            SYNC_PHASE_EXECUTING_ACTIONS
-        );
-    }
-
-    /// 占位创建与其他动作混合时使用通用执行阶段，避免长传输误显示为物化。
-    #[test]
-    fn mixed_actions_use_generic_execution_phase() {
-        let placeholder = test_action(SyncActionType::CreatePlaceholder);
-        let upload = test_action(SyncActionType::Upload);
-
-        assert_eq!(
-            execution_phase_for_actions(&[placeholder, upload]),
-            SYNC_PHASE_EXECUTING_ACTIONS
-        );
-    }
-
-    /// 构造阶段分类测试所需的最小同步动作。
-    fn test_action(action_type: SyncActionType) -> SyncAction {
-        SyncAction {
-            action_type,
-            relative_path: Some("entry".to_string()),
-            file_id: Some("file-id".to_string()),
-            parent_file_id: None,
-            local_path: None,
-            cloud_file: None,
-            reason: None,
-        }
-    }
-}
+mod phase_tests;
 
 /// 返回结构动作从执行到结算必须保护的最小祖先路径集合。
 ///
@@ -1062,109 +958,10 @@ fn structural_settlement_paths(
     Ok(roots)
 }
 
+/// 验证 cycle 模块的私有合同。
 #[cfg(test)]
-mod settlement_activity_tests {
-    use super::*;
+mod settlement_activity_tests;
 
-    fn action(
-        action_type: SyncActionType,
-        relative_path: &str,
-        file_id: Option<&str>,
-    ) -> SyncAction {
-        SyncAction {
-            action_type,
-            relative_path: Some(relative_path.to_string()),
-            file_id: file_id.map(str::to_string),
-            parent_file_id: None,
-            local_path: None,
-            cloud_file: None,
-            reason: None,
-        }
-    }
-
-    fn db_entry(file_id: &str, is_folder: bool) -> DbSnapshotEntry {
-        DbSnapshotEntry {
-            file_id: file_id.to_string(),
-            local_mtime: None,
-            local_size: None,
-            cloud_edited_time: None,
-            status: 0,
-            is_folder,
-        }
-    }
-
-    #[test]
-    fn settlement_paths_cover_move_source_destination_and_compress_descendants() {
-        let actions = vec![
-            action(
-                SyncActionType::MoveInCloud,
-                "archive/new-folder",
-                Some("folder-id"),
-            ),
-            action(
-                SyncActionType::CreatePlaceholder,
-                "archive/new-folder/remote.txt",
-                Some("child-id"),
-            ),
-            action(SyncActionType::CreateFolder, "independent", None),
-            action(SyncActionType::Download, "unlocked-download.txt", None),
-        ];
-        let db = std::collections::HashMap::from([(
-            "projects/old-folder".to_string(),
-            db_entry("folder-id", true),
-        )]);
-
-        assert_eq!(
-            structural_settlement_paths(&actions, &db).unwrap(),
-            vec![
-                "archive/new-folder".to_string(),
-                "independent".to_string(),
-                "projects/old-folder".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn settlement_paths_reject_ambiguous_move_identity() {
-        let actions = vec![action(
-            SyncActionType::MoveInCloud,
-            "archive/report.txt",
-            Some("same-id"),
-        )];
-        let db = std::collections::HashMap::from([
-            ("one/report.txt".to_string(), db_entry("same-id", false)),
-            ("two/report.txt".to_string(), db_entry("same-id", false)),
-        ]);
-
-        assert!(structural_settlement_paths(&actions, &db).is_err());
-    }
-}
-
+/// 验证 cycle 模块的私有合同。
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::error::{AppError, DriveTransportKind, RequestSemantics};
-
-    /// 可恢复失败必须保留请求位；确定性失败才允许作为终态结束本次请求。
-    #[test]
-    fn only_recoverable_cycle_errors_restore_sticky_requests() {
-        // 网络/解码类传输错误属于瞬时失败。
-        assert!(SyncEngine::is_recoverable_cycle_error(
-            &AppError::drive_transport_with_submission(DriveTransportKind::Network, false, false)
-        ));
-        // 限流与服务端 5xx 可恢复。
-        assert!(SyncEngine::is_recoverable_cycle_error(
-            &AppError::drive_from_response(503, "{}", None, RequestSemantics::Read, false)
-        ));
-        assert!(SyncEngine::is_recoverable_cycle_error(
-            &AppError::drive_from_response(429, "{}", None, RequestSemantics::Read, false)
-        ));
-        // 4xx 与本地配置错误不可恢复，不应无限重试。
-        assert!(!SyncEngine::is_recoverable_cycle_error(
-            &AppError::drive_from_response(403, "{}", None, RequestSemantics::Read, false)
-        ));
-        assert!(!SyncEngine::is_recoverable_cycle_error(&AppError::generic(
-            "云端检查点不可信"
-        )));
-    }
-}
+mod tests;

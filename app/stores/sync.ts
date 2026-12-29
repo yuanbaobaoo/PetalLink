@@ -19,6 +19,12 @@ export const useSyncStore = defineStore("sync", () => {
   const isLinux = isLinuxPlatform();
   // 后端权威快照的唯一持有处；各字段经同名 computed 暴露，杜绝逐字段赋值漂移。
   const state = ref<SyncGlobalState | null>(null);
+  // 生命周期独立于同步周期，空闲不能证明服务已就绪。
+  const lifecycle = computed(() => state.value?.lifecycle);
+  // 引擎失败或暂时等待的说明。
+  const engineError = computed(() => state.value?.engine_error);
+  // 被隔离的目录不参与其他文件的同步。
+  const isolatedPaths = computed(() => state.value?.isolated_paths ?? []);
   // 全局同步状态
   const revision = computed(() => state.value?.revision ?? 0);
   // 本轮总任务数。
@@ -234,6 +240,7 @@ export const useSyncStore = defineStore("sync", () => {
   }
 
   return {
+    lifecycle, engineError, isolatedPaths,
     revision, total, completed, uploading, downloading, waitingNetwork,
     failed, transferFailed, failedItems, conflict, editing, blockedCloudDeletes,
     deferredActions,

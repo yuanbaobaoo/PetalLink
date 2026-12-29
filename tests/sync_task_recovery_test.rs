@@ -1131,3 +1131,72 @@ async fn ambiguous_upload_error_settles_without_failure_notification() {
         Some(i32::from(TransferErrorKind::RemoteAmbiguous))
     );
 }
+
+/// 旧版下载会把点击时已经修改过的 108 B 文件记作合法目标，恢复必须再查 51 B 基线。
+#[tokio::test]
+async fn interrupted_update_cannot_overwrite_preexisting_local_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("mount");
+    let path = root.join(MOVED_RELATIVE_PATH);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, [7; 108]).unwrap();
+    let db = open_database(&temp.path().join("state.db"));
+    insert_sync_baseline(&db.lock(), MOVED_RELATIVE_PATH);
+    db.lock()
+        .execute("UPDATE sync_items SET local_size=51,size=51", [])
+        .unwrap();
+
+    // 构造与当前本地文件完全匹配、与成功基线不符的旧下载快照。
+    let mut task = running_moved_download_task(&path);
+    task.direction = 3;
+    task.operation = Some(TransferOperation::DownloadUpdate.into());
+    task.source_size = Some(108);
+    task.source_mtime =
+        petal_link_lib::core::fs_meta::metadata_mtime_ms(&std::fs::metadata(&path).unwrap());
+    task.total_size = 51;
+    let id = insert_task(&db.lock(), &task);
+    let runner = recovered_download_runner(db.clone(), root, true);
+    let summary = runner.recover_startup().await.unwrap();
+    assert_eq!(summary.failed, 1);
+    assert_eq!(std::fs::read(&path).unwrap(), [7; 108]);
+    let state: i32 = db
+        .lock()
+        .query_row("SELECT state FROM transfer_queue WHERE id=?1", [id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(state, i32::from(TransferState::RestartRequired));
+    let reason = runner.enqueue_retry(id).await.unwrap_err().to_string();
+    assert!(reason.contains("未同步修改"), "{reason}");
+    assert_eq!(std::fs::read(&path).unwrap(), [7; 108]);
+}
+
+/// 普通下载不能把同路径待上传任务改写成下载。
+#[test]
+fn download_does_not_replace_pending_upload() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, path) = create_local_source(&temp);
+    let db = open_database(&temp.path().join("state.db"));
+    let runner = recovered_download_runner(db.clone(), root, true);
+    let mut task = verifying_task(&path, NOW_MS);
+    task.state = TransferState::Pending.into();
+    task.remote_result_file_id = None;
+    task.error_kind = None;
+    task.error_message = None;
+    task.next_retry_at = None;
+    let id = insert_task(&db.lock(), &task);
+    task.direction = 3;
+    task.operation = Some(TransferOperation::DownloadUpdate.into());
+    let result = runner.enqueue(task).unwrap();
+    assert_eq!(result.task_id, id);
+    assert_eq!(result.disposition, TaskDisposition::BlockedByActiveIntent);
+    let direction: i32 = db
+        .lock()
+        .query_row(
+            "SELECT direction FROM transfer_queue WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(direction, UPLOAD_DIRECTION);
+}

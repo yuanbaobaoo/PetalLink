@@ -38,6 +38,11 @@ pub type TransferSettledNotifier = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// 为传输任务提供引擎关闭与路径冲突准入门。
 pub trait TaskActivityGate: Send + Sync {
+    /// 调度前排除隔离路径，实际副作用仍须通过 begin。
+    fn allows_recovery(&self, _relative_path: Option<&str>) -> bool {
+        true
+    }
+
     /// 尝试登记任务活动，并返回自动释放的 guard。
     fn begin(&self, relative_path: Option<&str>) -> AppResult<Box<dyn Send>>;
 }

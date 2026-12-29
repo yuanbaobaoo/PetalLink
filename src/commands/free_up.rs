@@ -610,6 +610,14 @@ pub async fn sync_download_on_demand(
     file_id: String,
     dest_path: String,
 ) -> AppResult<DownloadOnDemandOutcome> {
+    sync_download_direct(file_id, dest_path).await
+}
+
+/// 旧下载命令也必须通过统一的落盘保护。
+pub(super) async fn sync_download_direct(
+    file_id: String,
+    dest_path: String,
+) -> AppResult<DownloadOnDemandOutcome> {
     download_on_demand(file_id, dest_path, true).await
 }
 

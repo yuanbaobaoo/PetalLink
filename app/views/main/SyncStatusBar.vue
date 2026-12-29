@@ -5,7 +5,7 @@ import { useSyncStore } from "@/stores/sync";
 import { useTransferStore } from "@/stores/transfer";
 import { isNameConflictTask } from "@/api/transfer";
 import type { TransferTask } from "@/api/transfer";
-import { MateDialog, MateButton, confirmDialog, showToast } from "@/components/mate";
+import { MateDialog, MateInfoBanner, MateButton, confirmDialog, showToast } from "@/components/mate";
 import { pad2 } from "@/utils/format";
 import { commands } from "@/api/generated";
 import type { InvalidPlaceholder } from "@/api/generated";
@@ -16,6 +16,13 @@ import type { FailedItem } from "@/api/generated";
 const sync = useSyncStore();
 // 传输 store
 const transfer = useTransferStore();
+
+// 引擎故障需要持续展示，不能被历史传输完成状态覆盖。
+const engineFailed = computed(() => sync.lifecycle === "failed");
+// 用户可查看隔离路径和启动失败原因。
+const showServiceDetails = ref(false);
+// 防止重试期间重复替换 watcher。
+const servicePending = ref(false);
 
 // 后端同步阶段对应的精确用户文案。
 const SYNC_PHASE_TEXT: Readonly<Record<string, string>> = {
@@ -36,6 +43,9 @@ const SYNC_PHASE_TEXT: Readonly<Record<string, string>> = {
 
 // 状态文案：根据 sync_phase 精确显示当前操作场景
 const statusText = computed(() => {
+  if (engineFailed.value) return "自动同步已停止，本地修改可能尚未上传";
+  if (sync.lifecycle === "starting" && sync.engineError) return sync.engineError;
+  if (sync.lifecycle === "stopping" || sync.lifecycle === "stopped") return "同步服务未运行";
   // 已知后端阶段优先于聚合队列状态。
   const phaseText = sync.syncPhase ? SYNC_PHASE_TEXT[sync.syncPhase] : undefined;
   if (phaseText) return phaseText;
@@ -50,6 +60,8 @@ const statusText = computed(() => {
   // 运行态字段是最终防线，漏 phase 时也不得误报完成。
   if (sync.isRunning || sync.isIndexing) return "正在同步…";
   if (sync.failed) return "同步存在失败项";
+  if (sync.lifecycle === "starting") return "同步服务正在启动…";
+  if (sync.isolatedPaths.length) return "部分目录暂停同步";
   return "同步完成";
 });
 
@@ -106,6 +118,28 @@ onMounted(async () => {
 watch(() => sync.failed, (failed) => {
   if (failed === 0) showFailedDialog.value = false;
 });
+
+/** 服务恢复时关闭已经失效的异常详情。 */
+watch(() => engineFailed.value || sync.isolatedPaths.length > 0, (visible) => {
+  if (!visible) showServiceDetails.value = false;
+});
+
+/**
+ * 故障时替换失败实例，局部冲突只重新核验，不改写目录身份。
+ */
+async function handleServiceRetry(): Promise<void> {
+  if (servicePending.value) return;
+  servicePending.value = true;
+  try {
+    if (engineFailed.value) await commands.syncRestartEngine();
+    else await commands.syncRecheckDirectories();
+    showServiceDetails.value = false;
+  } catch (error) {
+    showToast("恢复同步失败：" + extractErrorMessage(error), { variant: "error" });
+  } finally {
+    servicePending.value = false;
+  }
+}
 
 /**
  * 打开失败项弹窗
@@ -246,9 +280,10 @@ async function handleRetryAllFailed(): Promise<void> {
       <span
         class="dot"
         :class="{
-          'dot--brand pulse': !isIdle,
-          'dot--err': isIdle && !!sync.failed,
-          'dot--ok': isIdle && !sync.failed,
+          'dot--brand pulse': !isIdle && !engineFailed,
+          'dot--err': engineFailed || (isIdle && !!sync.failed),
+          'dot--warn': !engineFailed && isIdle && !sync.failed && !!sync.isolatedPaths.length,
+          'dot--ok': isIdle && !engineFailed && !sync.failed && !sync.isolatedPaths.length && sync.lifecycle === 'ready',
         }"
       />
       <span class="sync-bar__text">{{ statusText }}</span>
@@ -256,6 +291,9 @@ async function handleRetryAllFailed(): Promise<void> {
     </div>
 
     <div class="sync-bar__tags">
+      <MateButton v-if="engineFailed || sync.isolatedPaths.length" variant="text" @click="showServiceDetails = true">
+        {{ engineFailed ? "查看故障" : sync.isolatedPaths.length + " 个目录暂停同步" }}
+      </MateButton>
       <span v-if="sync.uploading" class="chip chip--brand">上传 {{ sync.uploading }}</span>
       <span v-if="sync.downloading" class="chip chip--brand">下载 {{ sync.downloading }}</span>
       <span v-if="sync.waitingNetwork" class="chip chip--warn">等待网络 {{ sync.waitingNetwork }}</span>
@@ -276,6 +314,26 @@ async function handleRetryAllFailed(): Promise<void> {
         {{ sync.invalidPlaceholders.length }} 个占位文件已失效
       </span>
     </div>
+
+    <MateDialog
+      v-if="engineFailed || sync.isolatedPaths.length"
+      v-model:open="showServiceDetails"
+      title-icon="alert"
+      :title="engineFailed ? '自动同步已停止' : '部分目录暂停同步'"
+    >
+      <MateInfoBanner :variant="engineFailed ? 'error' : 'warning'">
+        {{ sync.engineError || "目录身份无法确认，已保留原文件。其他路径继续同步。" }}
+      </MateInfoBanner>
+      <div class="failed-list">
+        <div v-for="path in sync.isolatedPaths" :key="path" class="failed-item__path">{{ path }}</div>
+      </div>
+      <template #footer>
+        <MateButton variant="text" @click="showServiceDetails = false">关闭</MateButton>
+        <MateButton variant="primary" :loading="servicePending" @click="handleServiceRetry">
+          {{ engineFailed ? "重新启动同步服务" : "重新检查" }}
+        </MateButton>
+      </template>
+    </MateDialog>
 
     <!-- 失败项弹窗 -->
     <MateDialog
@@ -412,6 +470,7 @@ async function handleRetryAllFailed(): Promise<void> {
 
 /* 状态点（v2 dot，同步中脉冲） */
 .dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+.dot--warn { background: var(--warn); }
 .dot--ok { background: var(--ok); }
 .dot--err { background: var(--err); }
 .dot--brand { background: var(--brand-500); }

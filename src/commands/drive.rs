@@ -713,57 +713,10 @@ pub async fn drive_get_about() -> AppResult<DriveAbout> {
 #[tauri::command]
 #[specta::specta]
 pub async fn drive_download_file(file_id: String, dest_path: String) -> AppResult<()> {
-    // 外部活动许可保证同步关闭不会与本次手动下载交错。
-    let engine = sync_engine()?;
-    let _activity = engine.begin_external_activity()?;
-    let m = mount()?;
-    let dest = std::path::PathBuf::from(&dest_path);
-    let rel = crate::core::paths::relative_path_from_mount(m.mount_dir(), &dest)?;
-    let dest = crate::core::paths::safe_join_under(m.mount_dir(), &rel, false)?;
-    // 以最新云端元数据构造可校验的持久下载意图。
-    let cloud = FILES_API.get(&file_id).await?;
-    let is_update = dest.is_file();
-    let operation = if is_update {
-        crate::sync::transfer_state::TransferOperation::DownloadUpdate
-    } else {
-        crate::sync::transfer_state::TransferOperation::Download
-    };
-    // 手动下载也进入统一任务状态机，支持恢复与进度发布。
-    let result = engine
-        .task_runner()?
-        .enqueue_and_run(repository::TransferTask {
-            direction: if is_update {
-                repository::transfer_direction::DOWNLOAD_UPDATE
-            } else {
-                repository::transfer_direction::DOWNLOAD
-            },
-            file_id: Some(file_id),
-            local_path: Some(dest.to_string_lossy().into_owned()),
-            name: cloud.name,
-            total_size: cloud.size,
-            created_at: chrono::Utc::now().timestamp_millis(),
-            relative_path: Some(rel),
-            parent_file_id: cloud
-                .parent_folder
-                .as_ref()
-                .and_then(|parents| parents.first().cloned()),
-            operation: Some(i32::from(operation)),
-            source_mtime: None,
-            source_size: None,
-            expected_cloud_edited_time: cloud.edited_time.map(|time| time.timestamp_millis()),
-            ..TransferTask::fresh_intent()
-        })
-        .await?;
-    if result.outcome.disposition == crate::sync::task_runner::TaskDisposition::Completed {
-        Ok(())
-    } else {
-        let user_message = result.outcome.disposition.user_message();
-        tracing::info!(
-            disposition = ?result.outcome.disposition,
-            user_message,
-            "下载未立即完成，已保留在传输队列"
-        );
-        Err(AppError::generic(user_message))
+    // 旧命令与按需下载使用同一套目标快照、身份与基线保护。
+    match super::free_up::sync_download_direct(file_id, dest_path).await? {
+        super::DownloadOnDemandOutcome::Completed => Ok(()),
+        super::DownloadOnDemandOutcome::Queued => Err(AppError::generic("已加入下载队列")),
     }
 }
 

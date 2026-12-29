@@ -8,6 +8,7 @@ const commandMocks = vi.hoisted(() => ({
   syncBatchFileStatus: vi.fn(),
   syncCheckFileLocalStatus: vi.fn(),
   syncDownloadOnDemand: vi.fn(),
+  syncAlignFile: vi.fn(),
   syncCheckSafeFreeUp: vi.fn(),
   openLocalItem: vi.fn(),
   revealLocalItem: vi.fn(),
@@ -104,6 +105,31 @@ afterEach(() => {
 });
 
 describe("FileListView 本地打开行为", () => {
+  it("手动对齐使用三方决策接口，不走按需下载", async () => {
+    commandMocks.syncAlignFile.mockResolvedValue("upload_queued");
+    mountList(driveFile());
+    await wrapper!.find(".file-row").trigger("contextmenu");
+    await flushPromises();
+    // 通过真实菜单触发，避免组件再次把手动操作绑定到下载。
+    const align = Array.from(document.body.querySelectorAll<HTMLButtonElement>(".ctx-item"))
+      .find((button) => button.textContent?.includes("执行双端对齐"));
+    expect(align).toBeDefined();
+    align!.click();
+    await flushPromises();
+    expect(commandMocks.syncAlignFile).toHaveBeenCalledWith("file-1", "Docs/report.pdf");
+    expect(commandMocks.syncDownloadOnDemand).not.toHaveBeenCalled();
+  });
+
+  it("本地未上传修改可以直接打开", async () => {
+    commandMocks.syncCheckFileLocalStatus.mockResolvedValue("modified");
+    mountList(driveFile());
+    await wrapper!.find(".file-row").trigger("dblclick");
+    await flushPromises();
+    expect(commandMocks.openLocalItem).toHaveBeenCalledWith("Docs/report.pdf");
+    expect(commandMocks.syncDownloadOnDemand).not.toHaveBeenCalled();
+    expect(commandMocks.syncAlignFile).not.toHaveBeenCalled();
+  });
+
   it("双击已同步文件时立即打开，不重复下载", async () => {
     mountList(driveFile());
 

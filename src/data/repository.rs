@@ -24,7 +24,6 @@ pub use folder_sync_jobs::delete_all_folder_sync_jobs;
 
 /// 同步基线记录的 SQLite 实现。
 mod sync_items;
-#[cfg(target_os = "linux")]
 pub use sync_items::find_by_local_path;
 #[allow(unused_imports)]
 pub use sync_items::{delete_all, find_by_file_id, load_all, reset_stale_statuses, upsert};

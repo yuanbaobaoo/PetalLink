@@ -213,7 +213,7 @@ pub(super) fn filter_blocked_path_changes(
     });
     let skipped = before.saturating_sub(actions.len());
     if skipped > 0 {
-        tracing::warn!(
+        tracing::debug!(
             skipped,
             blocked = blocked_changes.len(),
             "已隔离待结算路径变化，其他同步动作继续执行"

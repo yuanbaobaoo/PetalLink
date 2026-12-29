@@ -3,7 +3,7 @@
 //! 作业只负责「遍历目录并投递传输任务」这一段可观测的准备工作，
 //! 真正的文件传输一律落到 `transfer_queue`，两者通过 `enqueued` 计数关联。
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
@@ -85,7 +85,8 @@ pub fn enqueue(
             params![folder_id, rel_path, job_state::QUEUED, job_state::PLANNING],
             FolderSyncJob::from_row,
         )
-        .ok();
+        .optional()
+        .map_err(|e| AppError::generic(format!("读取已有目录作业失败：{e}")))?;
     if let Some(job) = existing {
         return Ok(job);
     }
@@ -142,6 +143,16 @@ pub fn list_active(conn: &Connection) -> AppResult<Vec<FolderSyncJob>> {
     collect(rows)
 }
 
+/// 恢复中断的规划。已投递任务仍由传输队列按路径去重，不改动终态作业。
+pub fn recover_planning(conn: &Connection) -> AppResult<usize> {
+    conn.execute(
+        "UPDATE folder_sync_jobs SET state=?1, started_at=NULL, planned_total=0, enqueued=0,
+                  error_message=NULL, state_revision=state_revision+1 WHERE state=?2",
+        params![job_state::QUEUED, job_state::PLANNING],
+    )
+    .map_err(|error| AppError::generic(format!("恢复目录作业失败：{error}")))
+}
+
 /// 取最早的排队作业并原子置为规划中；没有排队作业时返回 None。
 pub fn take_next_queued(conn: &Connection, now: i64) -> AppResult<Option<FolderSyncJob>> {
     let candidate = conn
@@ -150,7 +161,8 @@ pub fn take_next_queued(conn: &Connection, now: i64) -> AppResult<Option<FolderS
             [job_state::QUEUED],
             FolderSyncJob::from_row,
         )
-        .ok();
+        .optional()
+        .map_err(|e| AppError::generic(format!("读取排队作业失败：{e}")))?;
     let Some(job) = candidate else {
         return Ok(None);
     };
@@ -505,5 +517,26 @@ mod tests {
         let after = get(&connection, job.id).unwrap().unwrap();
         assert_eq!(after.planned_total, 7);
         assert_eq!(after.enqueued, 3);
+    }
+
+    /// 只有中断的规划要重扫，排队顺序与用户取消结果必须保留。
+    #[test]
+    fn recovery_requeues_only_interrupted_planning() {
+        let conn = open_database();
+        let first = enqueue(&conn, "a", "a", 1).unwrap();
+        let second = enqueue(&conn, "b", "b", 2).unwrap();
+        let canceled = enqueue(&conn, "c", "c", 3).unwrap();
+        cancel(&conn, canceled.id, 4).unwrap();
+        take_next_queued(&conn, 5).unwrap();
+        set_planned_total(&conn, first.id, 7).unwrap();
+        set_enqueued(&conn, first.id, 2).unwrap();
+        assert_eq!(recover_planning(&conn).unwrap(), 1);
+        assert_eq!(recover_planning(&conn).unwrap(), 0);
+        let job = take_next_queued(&conn, 6).unwrap().unwrap();
+        assert_eq!((job.id, job.planned_total, job.enqueued), (first.id, 0, 0));
+        assert_eq!(take_next_queued(&conn, 7).unwrap().unwrap().id, second.id);
+        assert!(take_next_queued(&conn, 8).unwrap().is_none());
+        conn.execute("DROP TABLE folder_sync_jobs", []).unwrap();
+        assert!(take_next_queued(&conn, 9).is_err());
     }
 }

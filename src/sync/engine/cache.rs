@@ -159,6 +159,46 @@ impl SyncEngine {
         Ok(())
     }
 
+    /// 手动对齐和按需下载的实时版本可能领先于 Changes。先合并同一对象的已知版本，
+    /// 防止落盘事件触发本地扫描后，旧云树重新投递刚被替换的版本。此处不推进游标或成功基线。
+    pub(crate) fn observe_download_version(&self, rel: &str, file: &DriveFile) -> AppResult<()> {
+        if file.is_folder() || file.size < 0 || file.edited_time.is_none() || file.id.is_empty() {
+            return Err(AppError::generic("缺少可信下载版本"));
+        }
+        let mut cloud = self.cloud.lock();
+        let (parent, name) = match rel.rsplit_once('/') {
+            Some((path, name)) => (cloud.path_to_id.get(path), name),
+            None => (cloud.root_folder_id.as_ref(), rel),
+        };
+        // 移动中的按需读取不能改写路径归属，交给既有移动恢复流程处理。
+        if name != file.name
+            || !parent.is_some_and(|id| {
+                file.parent_folder
+                    .as_ref()
+                    .is_some_and(|ids| ids.contains(id))
+            })
+        {
+            return Ok(());
+        }
+        if cloud.path_to_id.get(rel).is_some_and(|id| id != &file.id) {
+            return Err(AppError::generic("云端路径身份已变化，请刷新索引"));
+        }
+        if let Some(cached) = cloud.tree.get(rel) {
+            if cached.is_folder() || cached.id != file.id || cached.edited_time > file.edited_time {
+                return Err(AppError::generic("云端索引已有其他版本，请刷新后重试"));
+            }
+            if cached.edited_time == file.edited_time && cached.size == file.size {
+                return Ok(());
+            }
+        } else if cloud.path_to_id.values().any(|id| id == &file.id) {
+            // 同一身份正在移动，不创建第二个索引位置。
+            return Ok(());
+        }
+        cloud.path_to_id.insert(rel.into(), file.id.clone());
+        cloud.tree.insert(rel.into(), file.clone());
+        Ok(())
+    }
+
     /// 向云树插入条目。
     pub fn cloud_tree_insert(&self, rel: String, file: DriveFile) {
         self.cloud.lock().tree.insert(rel, file);

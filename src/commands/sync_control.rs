@@ -7,6 +7,20 @@ use crate::sync::task_runner::RetryAllSummary;
 
 use super::sync_engine;
 
+/// 重新安装失败的同步服务，保留原挂载和队列。
+#[tauri::command]
+#[specta::specta]
+pub async fn sync_restart_engine(app: AppHandle) -> AppResult<()> {
+    crate::runtime::restart_failed_engine(&app).await
+}
+
+/// 仅重新核验本地目录身份，避免从异常提示触发全盘写入。
+#[tauri::command]
+#[specta::specta]
+pub async fn sync_recheck_directories() -> AppResult<()> {
+    sync_engine()?.recheck_directories().await
+}
+
 /// 触发云端树全量刷新与同步周期。
 #[tauri::command]
 #[specta::specta]

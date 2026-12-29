@@ -769,6 +769,30 @@ impl SyncExecutor {
             Err(error) => return ActionResult::fail(error.to_string(), false),
         };
         let task = self.pending_task_for_action(action);
+        // 无法证明覆盖安全时在投递前停止，避免恢复器反复要求重新规划同一个任务。
+        if task.direction == transfer_direction::DOWNLOAD_UPDATE {
+            if let (Some(db), Some(rel), Some(id), Some(path), Some(mtime), Some(size)) = (
+                &self.db,
+                &task.relative_path,
+                &task.file_id,
+                &task.local_path,
+                task.source_mtime,
+                task.source_size,
+            ) {
+                if let Err(error) = crate::sync::download_guard::validate_update(
+                    &db.lock(),
+                    rel,
+                    id,
+                    Path::new(path),
+                    mtime,
+                    size,
+                ) {
+                    return ActionResult::fail(error.to_string(), false);
+                }
+            } else {
+                return ActionResult::fail("缺少覆盖下载所需的本地版本证据", false);
+            }
+        }
         if let Some(dispatcher) = &self.background_dispatcher {
             return match runner.enqueue(task) {
                 Ok(enqueued) => {
@@ -897,132 +921,6 @@ impl SyncExecutor {
     }
 }
 
+/// 验证 transfer_operations 模块的私有合同。
 #[cfg(test)]
-mod collision_tests {
-    use chrono::TimeZone;
-
-    use super::{decide_name_collision, NameCollisionDecision, COLLISION_WINDOW_BACK_MS};
-    use crate::drive::models::{DriveFile, FileCategory};
-
-    fn file(id: &str, size: i64, created_offset_ms: i64, hash: Option<&str>) -> DriveFile {
-        let task_created_at = 1_000_000_000_i64;
-        DriveFile {
-            id: id.to_string(),
-            name: "报告.docx".to_string(),
-            category: FileCategory::Document,
-            size,
-            parent_folder: None,
-            description: None,
-            created_time: Some(
-                chrono::Utc
-                    .timestamp_millis_opt(task_created_at + created_offset_ms)
-                    .unwrap(),
-            ),
-            edited_time: None,
-            mime_type: None,
-            content_hash: hash.map(str::to_string),
-            thumbnail_link: None,
-        }
-    }
-
-    const TASK_CREATED_AT: i64 = 1_000_000_000;
-    const SIZE: i64 = 2048;
-    const HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const HASH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-
-    #[test]
-    fn no_candidates_is_conflict() {
-        match decide_name_collision(vec![], SIZE, TASK_CREATED_AT, None) {
-            NameCollisionDecision::Conflict => {}
-            _ => panic!("无同名候选应判冲突"),
-        }
-    }
-
-    #[test]
-    fn unique_candidate_in_window_without_hash_is_adopted() {
-        let candidate = file("f1", SIZE, 60_000, None);
-        match decide_name_collision(vec![candidate], SIZE, TASK_CREATED_AT, None) {
-            NameCollisionDecision::Adopt(file) => assert_eq!(file.id, "f1"),
-            _ => panic!("窗口内唯一同名同大小候选应被采纳"),
-        }
-    }
-
-    #[test]
-    fn candidate_outside_window_without_hash_is_conflict() {
-        // 窗口下界之外（早于任务创建 120s 容忍）
-        let candidate = file("f1", SIZE, -COLLISION_WINDOW_BACK_MS - 1, None);
-        match decide_name_collision(vec![candidate], SIZE, TASK_CREATED_AT, None) {
-            NameCollisionDecision::Conflict => {}
-            _ => panic!("窗口外且哈希不可比的候选应判冲突"),
-        }
-    }
-
-    #[test]
-    fn hash_equal_candidate_is_adopted_regardless_of_window() {
-        // 远早于窗口下界，但哈希一致即内容已证明。
-        let candidate = file("f1", SIZE, -30 * 24 * 60 * 60 * 1_000, Some(HASH_A));
-        match decide_name_collision(vec![candidate], SIZE, TASK_CREATED_AT, Some(HASH_A)) {
-            NameCollisionDecision::Adopt(file) => assert_eq!(file.id, "f1"),
-            _ => panic!("哈希一致的候选应无视创建窗口被采纳"),
-        }
-    }
-
-    #[test]
-    fn hash_mismatch_is_conflict_even_in_window() {
-        let candidate = file("f1", SIZE, 60_000, Some(HASH_B));
-        match decide_name_collision(vec![candidate], SIZE, TASK_CREATED_AT, Some(HASH_A)) {
-            NameCollisionDecision::Conflict => {}
-            _ => panic!("哈希不一致的候选必须判冲突，绝不采纳"),
-        }
-    }
-
-    #[test]
-    fn size_mismatch_is_conflict() {
-        let candidate = file("f1", SIZE + 1, 60_000, None);
-        match decide_name_collision(vec![candidate], SIZE, TASK_CREATED_AT, None) {
-            NameCollisionDecision::Conflict => {}
-            _ => panic!("大小不一致应判冲突"),
-        }
-    }
-
-    #[test]
-    fn multiple_candidates_are_conflict() {
-        let c1 = file("f1", SIZE, 60_000, None);
-        let c2 = file("f2", SIZE, 120_000, None);
-        match decide_name_collision(vec![c1, c2], SIZE, TASK_CREATED_AT, None) {
-            NameCollisionDecision::Conflict => {}
-            _ => panic!("多个候选无法证明唯一性，应判冲突"),
-        }
-    }
-
-    #[test]
-    fn hash_disambiguates_multiple_candidates() {
-        // 两个同名同大小候选，只有哈希一致者可被证明。
-        let c1 = file("f1", SIZE, 60_000, Some(HASH_B));
-        let c2 = file("f2", SIZE, 120_000, Some(HASH_A));
-        match decide_name_collision(vec![c1, c2], SIZE, TASK_CREATED_AT, Some(HASH_A)) {
-            NameCollisionDecision::Adopt(file) => assert_eq!(file.id, "f2"),
-            _ => panic!("哈希应从多候选中收敛出唯一匹配"),
-        }
-    }
-
-    #[test]
-    fn folder_candidate_is_never_adopted() {
-        let mut candidate = file("f1", SIZE, 60_000, None);
-        candidate.category = FileCategory::Folder;
-        match decide_name_collision(vec![candidate], SIZE, TASK_CREATED_AT, None) {
-            NameCollisionDecision::Conflict => {}
-            _ => panic!("目录候选不应被采纳"),
-        }
-    }
-
-    #[test]
-    fn missing_created_time_without_hash_is_conflict() {
-        let mut candidate = file("f1", SIZE, 60_000, None);
-        candidate.created_time = None;
-        match decide_name_collision(vec![candidate], SIZE, TASK_CREATED_AT, None) {
-            NameCollisionDecision::Conflict => {}
-            _ => panic!("缺创建时间且哈希不可比的候选应判冲突"),
-        }
-    }
-}
+mod collision_tests;

@@ -697,3 +697,72 @@ fn failed_action_updates_only_exact_baseline_identity() {
     assert_eq!(status_a, (FAILED, Some("failed".to_string())));
     assert_eq!(status_b, (SYNCED, None));
 }
+
+/// 未就绪的引擎不能遗留没有消费者的目录作业，也不能执行单文件对齐。
+#[tokio::test]
+async fn unstarted_engine_rejects_new_manual_sync_work() {
+    let (engine, _) = new_engine();
+    let engine = Arc::new(engine);
+    assert!(engine
+        .enqueue_folder_sync("folder", "docs")
+        .unwrap_err()
+        .to_string()
+        .contains("尚未就绪"));
+    assert!(engine.align_file("id", "docs/file").await.is_err());
+}
+
+/// 同一份三方版本信息在手动和自动同步时必须给出一致决策。
+#[test]
+fn existing_file_direction_uses_last_successful_versions() {
+    use petal_link_lib::mount::manager::LocalFileEntry;
+    use petal_link_lib::sync::planner::{DbSnapshotEntry, SyncPlanner, SyncSnapshot};
+    let rel = "notes/file.md";
+    let db = DbSnapshotEntry {
+        file_id: "file".into(),
+        local_mtime: Some(1000),
+        local_size: Some(51),
+        cloud_edited_time: Some(2000),
+        status: SYNCED,
+        is_folder: false,
+    };
+    for (size, time, expected) in [
+        (108, 2000, Some(SyncActionType::Upload)),
+        (0, 2000, Some(SyncActionType::Upload)),
+        (51, 2000, None),
+        (51, 3000, Some(SyncActionType::Download)),
+        (108, 3000, Some(SyncActionType::CreateConflictCopy)),
+    ] {
+        let local = LocalFileEntry {
+            relative_path: rel.into(),
+            absolute_path: rel.into(),
+            size,
+            mtime: 1000,
+            is_folder: false,
+            is_placeholder: false,
+        };
+        let cloud = DriveFile {
+            id: "file".into(),
+            name: "file.md".into(),
+            size: 51,
+            edited_time: chrono::DateTime::from_timestamp_millis(time),
+            ..Default::default()
+        };
+        let action = SyncPlanner.plan_existing_file(rel, &local, &cloud, &db);
+        assert_eq!(action.map(|a| a.action_type), expected);
+        let snapshot = SyncSnapshot {
+            local: [(rel.into(), local)].into(),
+            cloud: [(rel.into(), cloud)].into(),
+            db: [(rel.into(), db.clone())].into(),
+            is_startup_resume: false,
+            cloud_tree_trusted: true,
+        };
+        assert_eq!(
+            SyncPlanner
+                .plan(&snapshot)
+                .into_iter()
+                .map(|a| a.action_type)
+                .collect::<Vec<_>>(),
+            expected.into_iter().collect::<Vec<_>>()
+        );
+    }
+}

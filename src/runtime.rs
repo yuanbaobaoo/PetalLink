@@ -157,10 +157,10 @@ pub fn set_sync_engine(e: Arc<SyncEngine>) {
 
 /// 获取 SyncEngine（未启动时报错）。
 pub fn sync_engine() -> AppResult<Arc<SyncEngine>> {
-    SYNC_ENGINE
-        .lock()
-        .clone()
-        .ok_or_else(|| AppError::generic("同步引擎未启动（尚未配置同步目录）"))
+    let engine =
+        try_sync_engine().ok_or_else(|| AppError::generic("同步引擎未启动（尚未配置同步目录）"))?;
+    engine.ensure_available()?;
+    Ok(engine)
 }
 
 /// 获取 SyncEngine（可能为 None，托盘等非关键路径用）。
@@ -660,6 +660,36 @@ pub(crate) async fn replace_runtime_with_mount(
     }
 }
 
+/// 只允许替换当前失败的实例，重复点击不能关闭已经恢复的 watcher。
+pub(crate) async fn restart_failed_engine(app: &AppHandle) -> AppResult<()> {
+    let _operation = ENGINE_OWNERSHIP.replacement_gate.lock().await;
+    let _replacement = ENGINE_OWNERSHIP.begin_replacement();
+    let old = {
+        let _gate = ENGINE_OWNERSHIP.gate.lock();
+        let engine = try_sync_engine().ok_or_else(|| AppError::generic("请先配置同步目录"))?;
+        if engine.current_state().lifecycle != crate::sync::state::EngineLifecycle::Failed {
+            return Err(AppError::generic("同步服务正在启动或已恢复"));
+        }
+        engine
+    };
+    // 必须等旧实例所有活动收敛后才可安装替代引擎。
+    stop_virtual_fs_async().await;
+    old.shutdown().await;
+    let _gate = ENGINE_OWNERSHIP.gate.lock();
+    if !try_sync_engine().is_some_and(|current| Arc::ptr_eq(&current, &old)) {
+        return Err(AppError::generic("同步服务已切换，请刷新状态"));
+    }
+    SYNC_ENGINE.lock().take();
+    let result = ensure_engine_started_owned(app);
+    // 安装前置条件仍未满足时保留失败快照，允许再次重试。
+    if try_sync_engine().is_none() {
+        set_sync_engine(old);
+        result?;
+        return Err(AppError::generic("同步配置尚未就绪"));
+    }
+    result
+}
+
 /// 在同一所有权门禁内安装挂载管理器，并按持久化配置补齐缺失的同步引擎。
 pub(crate) fn install_runtime_with_mount(
     app: &AppHandle,
@@ -936,33 +966,7 @@ pub fn emit_folder_content_changed(app: &AppHandle) {
 
 /// 覆盖同步引擎安装与替换互斥边界的核心合同。
 #[cfg(test)]
-mod engine_ownership_tests {
-    use super::EngineOwnershipProtocol;
-
-    /// 活动替换事务存在时，普通安装必须被拒绝。
-    #[test]
-    fn active_replacement_blocks_installation() {
-        let protocol = EngineOwnershipProtocol::new();
-        let replacement = protocol.begin_replacement();
-
-        assert!(protocol.install(|| Ok(())).is_err());
-
-        drop(replacement);
-        assert!(protocol.install(|| Ok(())).is_ok());
-    }
-
-    /// 异步替换门必须串行覆盖完整的关闭与重新安装区间。
-    #[tokio::test]
-    async fn replacement_operations_are_serialized() {
-        let protocol = EngineOwnershipProtocol::new();
-        let first_operation = protocol.replacement_gate.lock().await;
-
-        assert!(protocol.replacement_gate.try_lock().is_err());
-
-        drop(first_operation);
-        assert!(protocol.replacement_gate.try_lock().is_ok());
-    }
-}
+mod engine_ownership_tests;
 
 /// 推送 Linux 按需云盘的真实挂载状态。
 #[cfg(target_os = "linux")]
@@ -975,64 +979,6 @@ pub fn emit_virtual_drive_status(app: &AppHandle) {
     }
 }
 
+/// 验证 runtime 模块的私有合同。
 #[cfg(test)]
-mod tests {
-    #[cfg(target_os = "linux")]
-    use super::EnginePathLease;
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn fuse_lease_drop_dispatches_sync_notification_from_non_tokio_thread() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
-        use std::time::Duration;
-
-        use parking_lot::Mutex;
-        use rusqlite::Connection;
-
-        let runtime = tokio::runtime::Runtime::new().expect("创建测试 runtime 失败");
-        let auth = Arc::new(crate::auth::service::AuthService::new());
-        let client = Arc::new(crate::drive::client::DriveClient::new(auth));
-        let files_api = Arc::new(crate::drive::files_api::FilesApi::new(client.clone()));
-        let changes_api = Arc::new(crate::drive::changes_api::ChangesApi::new(client));
-        let online_checks = Arc::new(AtomicUsize::new(0));
-        let observed_checks = online_checks.clone();
-        let mut engine = crate::sync::engine::SyncEngine::new(
-            files_api,
-            changes_api,
-            Arc::new(Mutex::new(
-                Connection::open_in_memory().expect("创建内存数据库失败"),
-            )),
-            Arc::new(crate::sync::status_aggregator::StatusAggregator::default()),
-            Vec::new(),
-            0,
-            0,
-        );
-        // 保持周期离线，使测试不访问数据库或网络；只验证通知已进入 runtime。
-        engine.set_online_check(Arc::new(move || {
-            observed_checks.fetch_add(1, Ordering::SeqCst);
-            false
-        }));
-        let lease = EnginePathLease {
-            guards: Some(Vec::new()),
-            engine: Arc::new(engine),
-            runtime: runtime.handle().clone(),
-            notify_local_change: true,
-        };
-
-        // fuser 的 release 回调正是在这种没有 Tokio reactor 的工作线程上析构句柄。
-        std::thread::spawn(move || drop(lease))
-            .join()
-            .expect("FUSE 工作线程析构租约不应 panic");
-
-        runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while online_checks.load(Ordering::SeqCst) == 0 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("同步通知应在应用 runtime 中得到执行");
-        });
-    }
-}
+mod tests;

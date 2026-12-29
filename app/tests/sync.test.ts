@@ -16,6 +16,9 @@ vi.mock("@/utils/platform", () => ({
  */
 function snapshot(overrides: Partial<SyncGlobalState> = {}): SyncGlobalState {
   return {
+    lifecycle: "ready",
+    engine_error: null,
+    isolated_paths: [],
     revision: 1,
     total: 3,
     completed: 2,

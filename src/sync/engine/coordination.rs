@@ -141,11 +141,6 @@ impl CycleCoordinator {
         })
     }
 
-    /// 判断是否无待处理请求且当前没有 owner。
-    pub(super) fn is_idle(&self) -> bool {
-        self.state.lock().pending == 0 && self.owner.try_lock().is_ok()
-    }
-
     /// 判断是否存在已合并但尚未取走的请求。
     pub(super) fn has_pending(&self) -> bool {
         self.state.lock().pending != 0
@@ -165,6 +160,8 @@ struct ActivityState {
     count: usize,
     active_paths: HashMap<String, usize>,
     exclusive_paths: HashSet<String>,
+    /// 同时约束重试、执行和结构操作，防止父目录动作穿透隔离。
+    isolated: Vec<String>,
 }
 
 /// 追踪普通传输与排他路径操作的生命周期。
@@ -182,13 +179,40 @@ impl Default for ActivityTracker {
                 count: 0,
                 active_paths: HashMap::new(),
                 exclusive_paths: HashSet::new(),
+                isolated: Vec::new(),
             }),
             idle: tokio::sync::Notify::new(),
         }
     }
 }
 
+impl ActivityState {
+    /// 隔离目录、其后代和可能整体移动或删除该目录的祖先。
+    fn check_path(&self, path: &str) -> AppResult<()> {
+        if let Some(root) = self
+            .isolated
+            .iter()
+            .find(|root| crate::core::paths::paths_overlap(root, path))
+        {
+            return Err(AppError::generic(format!(
+                "目录身份异常，已暂停同步：{root}"
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl ActivityTracker {
+    /// 用本次检查结果替换隔离范围，已恢复目录重新允许准入。
+    pub(super) fn replace_isolated(&self, paths: Vec<String>) {
+        self.state.lock().isolated = paths;
+    }
+
+    /// 手动命令读取快照之前也要核验路径。
+    pub(super) fn check_path(&self, path: &str) -> AppResult<()> {
+        self.state.lock().check_path(path)
+    }
+
     /// 登记普通活动，并拒绝与排他路径重叠的请求。
     pub(super) fn begin(self: &Arc<Self>, relative_path: Option<&str>) -> AppResult<ActivityGuard> {
         let mut state = self.state.lock();
@@ -197,6 +221,7 @@ impl ActivityTracker {
         }
         let relative_path = relative_path.map(str::to_string);
         if let Some(path) = relative_path.as_deref() {
+            state.check_path(path)?;
             if state
                 .exclusive_paths
                 .iter()
@@ -222,6 +247,7 @@ impl ActivityTracker {
         if !state.accepting {
             return Err(AppError::generic("同步引擎已停止，拒绝破坏性操作"));
         }
+        state.check_path(relative_path)?;
         if state
             .active_paths
             .keys()
@@ -311,6 +337,11 @@ impl Drop for ActivityGuard {
 pub(super) struct TaskRunnerActivityGate(pub(super) Arc<ActivityTracker>);
 
 impl crate::sync::task_runner::TaskActivityGate for TaskRunnerActivityGate {
+    /// 只跳过身份异常项，其他任务继续恢复。
+    fn allows_recovery(&self, relative_path: Option<&str>) -> bool {
+        relative_path.is_none_or(|rel| self.0.check_path(rel).is_ok())
+    }
+
     /// 为传输任务登记活动并返回自动释放的 guard。
     fn begin(&self, relative_path: Option<&str>) -> AppResult<Box<dyn Send>> {
         Ok(Box::new(self.0.begin(relative_path)?))

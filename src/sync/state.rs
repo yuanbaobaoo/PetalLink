@@ -70,9 +70,35 @@ pub struct SyncAction {
     pub reason: Option<String>,
 }
 
+/// 引擎服务状态，空闲与未启动必须可区分。
+#[derive(Debug, Clone, Copy, Serialize, Default, Type, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineLifecycle {
+    /// 尚未安装同步服务。
+    #[default]
+    Stopped,
+    /// 初始化或等待首次云端追平。
+    Starting,
+    /// 同步服务已就绪。
+    Ready,
+    /// 部分目录隔离，其他路径继续处理。
+    Degraded,
+    /// 启动或必要后台服务失败。
+    Failed,
+    /// 正在关闭活动准入。
+    Stopping,
+}
+
 /// 同步全局状态（对齐 dart SyncGlobalState，供 UI 透传）
 #[derive(Debug, Clone, Serialize, Default, Type)]
 pub struct SyncGlobalState {
+    /// 服务是否可用，独立于周期是否繁忙。
+    pub lifecycle: EngineLifecycle,
+    /// 引擎初始化失败或恢复等待原因。
+    pub engine_error: Option<String>,
+    /// 暂停同步的目录，解除冲突后由下一轮扫描移除。
+    pub isolated_paths: Vec<String>,
+
     /// 权威快照的进程内单调版本。
     pub revision: u64,
     pub total: u64,

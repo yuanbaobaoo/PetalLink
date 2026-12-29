@@ -15,7 +15,7 @@ use super::{mount, try_sync_engine, DB, STATUS_AGGREGATOR};
 
 /// 文件在本地挂载目录中的可观察同步状态。
 ///
-/// 前四个取值描述「本地事实」，后三个来自 `transfer_queue` 的在途事实：
+/// 文件与目录状态描述「本地事实」，后三个来自 `transfer_queue` 的在途事实：
 /// 文件列表必须能直接回答「谁在传、谁在确认、谁失败了」，而不是让用户去传输队列里猜。
 #[derive(Debug, Clone, Copy, Serialize, Type)]
 #[serde(rename_all = "snake_case")]
@@ -24,6 +24,8 @@ pub enum FileLocalStatus {
     Folder,
     /// 本地真实文件与成功同步基线一致。
     Synced,
+    /// 本地文件已修改或尚无可信成功版本。
+    Modified,
     /// 本地项是按需下载占位文件。
     Placeholder,
     /// 本地不存在可信同步文件。
@@ -86,8 +88,22 @@ fn transfer_states_by_path(
     Ok(by_path)
 }
 
-/// 查询文件本地同步状态（供前端删除确认用）。
-/// 返回 "folder" | "synced" | "placeholder" | "not_synced"
+/// 真实文件还需匹配上次成功同步的大小与修改时间。
+fn materialized_status(meta: &std::fs::Metadata, record: &repository::SyncItem) -> FileLocalStatus {
+    if meta.is_file()
+        && record.local_size == Some(meta.len() as i64)
+        && record.local_mtime.is_some()
+        && record.local_mtime == crate::core::fs_meta::metadata_mtime_ms(meta)
+        && record.cloud_edited_time.is_some()
+        && record.status == repository::sync_status::SYNCED
+    {
+        FileLocalStatus::Synced
+    } else {
+        FileLocalStatus::Modified
+    }
+}
+
+/// 查询文件本地状态，打开已有内容时禁止重新下载。
 #[tauri::command]
 #[specta::specta]
 pub fn sync_check_file_local_status(file_id: String) -> AppResult<FileLocalStatus> {
@@ -103,11 +119,11 @@ pub fn sync_check_file_local_status(file_id: String) -> AppResult<FileLocalStatu
     if let Ok(m) = mount() {
         let abs_path = m.mount_dir().join(&record.local_path);
         match std::fs::symlink_metadata(&abs_path) {
-            Ok(_) => {
-                if crate::mount::manager::is_placeholder_file(&abs_path) {
+            Ok(meta) => {
+                if meta.len() == 0 && crate::mount::manager::is_placeholder_file(&abs_path) {
                     return Ok(FileLocalStatus::Placeholder);
                 }
-                return Ok(FileLocalStatus::Synced);
+                return Ok(materialized_status(&meta, &record));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(AppError::generic(format!("读取本地同步状态失败：{error}"))),
@@ -189,10 +205,11 @@ pub async fn sync_batch_file_status(
                 .into_iter()
                 .map(|(file_id, abs_path)| {
                     let status = match std::fs::symlink_metadata(&abs_path) {
-                        Ok(_) if crate::mount::manager::is_placeholder_file(&abs_path) => {
+                        Ok(meta) if meta.len() == 0 && crate::mount::manager::is_placeholder_file(&abs_path) => {
                             FileLocalStatus::Placeholder
                         }
-                        Ok(_) => FileLocalStatus::Synced,
+                        Ok(meta) => records.get(&file_id).and_then(Option::as_ref)
+                            .map_or(FileLocalStatus::Modified, |row| materialized_status(&meta, row)),
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                             FileLocalStatus::NotSynced
                         }
@@ -220,6 +237,10 @@ pub async fn sync_batch_file_status(
 pub async fn sync_state() -> AppResult<SyncGlobalState> {
     // 引擎已启动时以当前运行时状态重新聚合并广播完整快照。
     if let Some(e) = try_sync_engine() {
+        let current = e.current_state();
+        if current.lifecycle == crate::sync::state::EngineLifecycle::Failed {
+            return Ok(current);
+        }
         return e.recompute_and_broadcast_state();
     }
     // 引擎未启动时复用进程级版本源，从数据库生成完整兜底快照。

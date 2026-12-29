@@ -71,6 +71,8 @@ pub(super) fn same_transfer_intent(left: &TransferTask, right: &TransferTask) ->
         }
         Some(TransferOperation::Download | TransferOperation::DownloadUpdate) => {
             left.parent_file_id == right.parent_file_id
+                && left.source_mtime == right.source_mtime
+                && left.source_size == right.source_size
                 && left.expected_cloud_edited_time == right.expected_cloud_edited_time
         }
         _ => false,
@@ -188,6 +190,20 @@ impl TaskRunner {
                 .iter()
                 .filter(|candidate| candidate.state_kind().is_ok_and(is_path_blocking_state))
                 .collect::<Vec<_>>();
+            // 按需下载不能通过重规划撤销尚未落云的本地上传。
+            if matches!(
+                task.operation_kind().ok().flatten(),
+                Some(TransferOperation::Download | TransferOperation::DownloadUpdate)
+            ) {
+                if let Some(upload) = path_tasks.iter().find(|candidate| {
+                    candidate.direction == repository::transfer_direction::UPLOAD
+                        && candidate.state_kind().is_ok_and(|state| {
+                            state.occupies_path(candidate.remote_result_file_id.as_deref())
+                        })
+                }) {
+                    return Ok(Admitted::Blocked(upload.id));
+                }
+            }
             // 运行中或远端核验中的写入具有最高优先级，不能被重新规划覆盖。
             if let Some(inflight) = blocking.iter().find(|candidate| {
                 candidate.state_kind().is_ok_and(|state| {
@@ -309,6 +325,7 @@ impl TaskRunner {
                 return Err(AppError::generic("任务已结束，不可重试"));
             }
         }
+        let _activity = self.begin_activity(&current)?;
         // 静态校验只读本地元数据，微秒级；失败要持久化原因以便 UI 显示真实错误。
         if let Err(failure) = self.validate_static(&current) {
             self.persist_preflight_rejection(&current, failure.clone())?;

@@ -24,6 +24,9 @@ import TransferPopover from "@/views/main/TransferPopover.vue";
  */
 function makeState(overrides: Partial<SyncGlobalState> = {}): SyncGlobalState {
   return {
+    lifecycle: "ready",
+    engine_error: null,
+    isolated_paths: [],
     revision: 1,
     total: 0,
     completed: 0,
@@ -192,6 +195,19 @@ describe("SyncStatusBar 活动态与失败事实", () => {
     expect(wrapper.text()).not.toContain("同步完成");
   });
 
+  it("服务失败与目录隔离均不能误报同步完成", async () => {
+    // 传输队列为空时仍需持续提示故障。
+    const sync = useSyncStore();
+    sync.applyState(makeState({ lifecycle: "failed", engine_error: "文件监听失败" }));
+    // 服务恢复后展示仍然隔离的目录。
+    const wrapper = shallowMount(SyncStatusBar);
+    expect(wrapper.text()).toContain("自动同步已停止");
+    sync.applyState(makeState({ revision: 2, lifecycle: "degraded", isolated_paths: ["资料/src"] }));
+    await flushPromises();
+    expect(wrapper.text()).toContain("部分目录暂停同步");
+    expect(wrapper.text()).not.toContain("同步完成");
+  });
+
   it("首次渲染主动加载队列后识别 BackingOff", async () => {
     vi.mocked(transferApi.listAllTransfers).mockResolvedValue([
       task(1, TRANSFER_STATE.BACKING_OFF),
@@ -250,6 +266,7 @@ describe("SyncStatusBar 活动态与失败事实", () => {
     // 当前同步状态。
     const sync = useSyncStore();
     sync.applyState({
+      ...makeState(),
       revision: 1,
       total: 1,
       completed: 0,
@@ -280,6 +297,7 @@ describe("SyncStatusBar 活动态与失败事实", () => {
     // 当前同步状态。
     const sync = useSyncStore();
     sync.applyState({
+      ...makeState(),
       revision: 1,
       total: 2,
       completed: 1,
@@ -310,6 +328,7 @@ describe("SyncStatusBar 活动态与失败事实", () => {
     // 同步状态 store
     const sync = useSyncStore();
     sync.applyState({
+      ...makeState(),
       revision: 1,
       total: 1,
       completed: 0,
@@ -336,6 +355,7 @@ describe("SyncStatusBar 活动态与失败事实", () => {
     expect(wrapper.findComponent(MateDialog).props("open")).toBe(true);
 
     sync.applyState({
+      ...makeState(),
       revision: 2,
       total: 1,
       completed: 1,

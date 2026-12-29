@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::sync::state::SYNC_PHASE_SYNCING_STARTUP;
+use crate::sync::state::{EngineLifecycle, SYNC_PHASE_SYNCING_STARTUP};
 
 use super::coordination::{network_listener_loop, watcher_listener_loop, TaskRunnerActivityGate};
 use super::*;
@@ -98,6 +98,7 @@ impl SyncEngine {
             mass_delete_approved: AtomicBool::new(false),
             schedule_revision: AtomicU64::new(0),
             started: AtomicBool::new(false),
+            folder_worker_alive: AtomicBool::new(false),
             online_check: Arc::new(crate::core::net_guard::is_online),
             // 请求层失败先经即时探测确认再标记离线，避免单次传输错误误判全局断网
             request_network_failure_reporter: Arc::new(|| {
@@ -105,6 +106,7 @@ impl SyncEngine {
             }),
             known_waiting_count: Mutex::new(None),
             activity: Arc::new(ActivityTracker::default()),
+            deferred_startup_tasks: Mutex::new(HashMap::new()),
             background_scheduled: AtomicBool::new(false),
             incremental_since_full: AtomicU32::new(0),
             last_checkpoint_persist_ms: AtomicI64::new(0),
@@ -209,8 +211,8 @@ impl SyncEngine {
     /// 释放 folder_syncing 锁（与 try_begin_folder_sync 配对）。
     pub fn end_folder_sync(self: &Arc<Self>) {
         *self.folder_syncing.lock() = false;
-        if !self.cycle.is_idle() {
-            self.request_cycle_background("local-watcher");
+        if self.cycle.has_pending() {
+            self.schedule_background_drain();
         }
     }
 
@@ -235,6 +237,10 @@ impl SyncEngine {
         if let Some(late_watcher) = late_watcher {
             late_watcher.stop().await;
         }
+        let mut state = self.state.lock();
+        if state.lifecycle != EngineLifecycle::Failed {
+            state.lifecycle = EngineLifecycle::Stopped;
+        }
     }
 
     /// 关闭流程的同步子集：仅设置关闭标志并释放监视器句柄。
@@ -253,8 +259,14 @@ impl SyncEngine {
                 .status_aggregator
                 .lock_publication_with_contention_hook(on_publication_contention);
             *self.shutdown.lock() = true;
+            self.started.store(false, Ordering::Release);
+            *self.running.lock() = false;
+            let mut state = self.state.lock();
+            if state.lifecycle != EngineLifecycle::Failed {
+                state.lifecycle = EngineLifecycle::Stopping;
+            }
         }
-        let _ = self.shutdown_tx.send(true);
+        self.shutdown_tx.send_replace(true);
         self.backoff_changed.notify_waiters();
         // 取出并释放 watcher，同步关闭平台底层事件流。
         let taken = self.watcher.lock().take();
@@ -267,8 +279,21 @@ impl SyncEngine {
         // 先订阅再读取当前网络 level，启动收敛结束后才运行 receiver，
         // 避免已缓冲边沿与首个云端快照竞争。
         let network_transitions = crate::core::net_guard::subscribe();
-        self.start_with_network_receiver(network_transitions, true)
-            .await
+        {
+            let shutdown = self.shutdown.lock();
+            let mut running = self.running.lock();
+            if *running || *shutdown {
+                return Err(AppError::generic("引擎已经启动或已关闭"));
+            }
+            *running = true;
+        }
+        let result = self
+            .start_with_network_receiver(network_transitions, true)
+            .await;
+        if let Err(error) = &result {
+            self.fail_service(error.to_string());
+        }
+        result
     }
 
     /// 在已建立网络订阅的前提下完成启动收敛与后台任务装配。
@@ -282,9 +307,9 @@ impl SyncEngine {
             tracing::info!("引擎已 shutdown，跳过启动");
             return Ok(());
         }
-        *self.running.lock() = true;
 
         if let Err(error) = self.update_runtime_and_broadcast(|runtime| {
+            runtime.lifecycle = EngineLifecycle::Starting;
             runtime.is_running = true;
             runtime.sync_phase = Some(SYNC_PHASE_SYNCING_STARTUP.to_string());
         }) {
@@ -302,7 +327,10 @@ impl SyncEngine {
         // 此前到达的请求保持待处理，并合并进启动周期或唯一跟进周期。
         let startup_deferred = match self.run_sync_cycle("startup-resume").await {
             Ok(()) => false,
-            Err(error) if !self.is_online() || Self::is_recoverable_cycle_error(&error) => {
+            Err(error)
+                if self.cycle.has_pending()
+                    && (!self.is_online() || Self::is_recoverable_cycle_error(&error)) =>
+            {
                 tracing::warn!(%error, "启动同步暂不可执行，保留 STARTUP 等待后台恢复");
                 true
             }
@@ -310,29 +338,35 @@ impl SyncEngine {
         };
         self.ensure_cycle_active()?;
 
-        // 在启用任何可入队新周期的来源前先发布启动空闲状态；
-        // 已创建 receiver 会保留缓冲的网络边沿，并在此后处理。
+        // 服务装配失败必须向上返回，不能保留仅能入队的空引擎。
+        crate::data::repository::folder_sync_jobs::recover_planning(&self.db.lock())?;
+        self.start_watcher().await?;
+        self.ensure_cycle_active()?;
+        self.start_cloud_refresh_timer().await;
+        self.start_backoff_scheduler();
+        self.start_folder_sync_worker();
+        self.start_verify_scheduler();
+        self.started.store(true, Ordering::Release);
         self.update_runtime_and_broadcast(|runtime| {
             runtime.is_running = false;
             runtime.is_indexing = false;
             runtime.sync_phase = None;
+            if startup_deferred {
+                runtime.engine_error = Some("首次同步等待网络或云端恢复".into());
+            } else {
+                runtime.lifecycle = if runtime.isolated_paths.is_empty() {
+                    EngineLifecycle::Ready
+                } else {
+                    EngineLifecycle::Degraded
+                };
+            }
         })?;
-        self.started.store(true, Ordering::Release);
-
         self.start_network_listener(network_transitions);
-        self.ensure_cycle_active()?;
-
-        // 云端树扫描完成后再启动本地监视器。
-        self.start_watcher().await;
-        self.ensure_cycle_active()?;
-
-        // 启动云端定时刷新任务（poll_interval_secs=0 时内部不启动）
-        self.start_cloud_refresh_timer().await;
-        self.start_backoff_scheduler();
-        // 目录同步作业队列：用户点击的「双端对齐」在这里排队执行，永不因引擎忙报错。
-        self.start_folder_sync_worker();
-        // 核验通道：独立的 10 秒节拍，不再借道 ONLINE_RECOVERY 周期。
-        self.start_verify_scheduler();
+        // 首次扫描与 watcher 生效之间可能有本地编辑，补扫只在云端可信时执行。
+        if !startup_deferred {
+            self.request_cycle_background("startup-catchup");
+        }
+        self.notify_folder_queue_changed();
 
         // 网络仍为 Online 时也可能发生短暂云端失败，因此不能依赖转换边沿唤醒。
         // 显式消费保留的 STARTUP 请求，由后台 worker 执行有界退避。
@@ -369,44 +403,51 @@ impl SyncEngine {
         }
     }
 
-    /// 恢复/清理所有中断的传输任务（kill 后重启时调用）。
-    /// - 下载：清理 .tmp → 标记 FAILED（planner 下轮重新创建下载任务）
-    /// - 上传有断点（session_url 非空 + 本地文件在）：尝试续传，失败则标记 FAILED
-    /// - 上传无断点：标记 FAILED（planner 下轮重新创建上传任务）
-    /// - 删除：标记 FAILED
+    /// 暂存启动时身份不明的任务，复查时仅挑出仍在原修订且已解除隔离的任务。
     pub(super) async fn recover_interrupted_transfers(
         &self,
-    ) -> crate::sync::task_runner::StartupRecoverySummary {
+        startup: bool,
+    ) -> AppResult<crate::sync::task_runner::StartupRecoverySummary> {
         let Some(task_runner) = &self.task_runner else {
-            tracing::warn!("TaskRunner 未初始化，跳过中断任务恢复");
-            return crate::sync::task_runner::StartupRecoverySummary::default();
+            return Ok(crate::sync::task_runner::StartupRecoverySummary::default());
         };
-        match task_runner.recover_startup().await {
-            Ok(summary) => {
-                tracing::info!(
-                    completed = summary.completed,
-                    waiting_network = summary.waiting_network,
-                    verifying_remote = summary.verifying_remote,
-                    failed = summary.failed,
-                    "中断传输已通过统一 TaskRunner 恢复"
-                );
-                summary
-            }
-            Err(error) => {
-                tracing::warn!(%error, "统一中断任务恢复失败");
-                crate::sync::task_runner::StartupRecoverySummary::default()
-            }
+        let previous = self.deferred_startup_tasks.lock().clone();
+        let mut deferred = HashMap::new();
+        // 仅周期 owner 能进入此处。不跨网络等待持锁，失败时保留旧记录。
+        let summary = task_runner
+            .recover_startup_matching(|task| {
+                if !startup && previous.get(&task.id) != Some(&task.state_revision) {
+                    return false;
+                }
+                if task
+                    .relative_path
+                    .as_deref()
+                    .is_some_and(|rel| self.check_path_allowed(rel).is_err())
+                {
+                    deferred.insert(task.id, task.state_revision);
+                    return false;
+                }
+                true
+            })
+            .await?;
+        if startup || previous != deferred {
+            tracing::info!(
+                completed = summary.completed,
+                waiting_network = summary.waiting_network,
+                verifying_remote = summary.verifying_remote,
+                failed = summary.failed,
+                isolated = deferred.len(),
+                "中断传输恢复检查完成"
+            );
+            *self.deferred_startup_tasks.lock() = deferred;
         }
+        Ok(summary)
     }
+
     /// 启动本地文件监听器，并把变更合并为重扫请求。
-    async fn start_watcher(self: &Arc<Self>) {
-        let _activity = match self.begin_external_activity() {
-            Ok(activity) => activity,
-            Err(_) => return,
-        };
-        if *self.shutdown.lock() {
-            return;
-        }
+    async fn start_watcher(self: &Arc<Self>) -> AppResult<()> {
+        let _activity = self.begin_external_activity()?;
+        self.ensure_cycle_active()?;
         if let Some(ref m) = self.mount {
             let watcher = Arc::new(LocalWatcher::new(
                 m.mount_dir(),
@@ -414,7 +455,7 @@ impl SyncEngine {
                 self.debounce_secs,
             ));
             if let Err(e) = watcher.start().await {
-                tracing::error!("watcher启动失败: {e}");
+                return Err(AppError::generic(format!("文件监听启动失败：{e}")));
             } else {
                 let installed = {
                     let shutdown_guard = self.shutdown.lock();
@@ -427,7 +468,7 @@ impl SyncEngine {
                 };
                 if !installed {
                     watcher.stop().await;
-                    return;
+                    return Err(AppError::generic("同步引擎已关闭"));
                 }
                 let rx = watcher.subscribe();
                 // 持 Arc<SyncEngine> 共享实时 cloud_tree/syncing（不再用冻结快照克隆）
@@ -442,6 +483,7 @@ impl SyncEngine {
                 });
             }
         }
+        Ok(())
     }
 
     /// 启动网络转换监听，在恢复在线时请求收敛。
@@ -491,7 +533,7 @@ impl SyncEngine {
                         continue;
                     }
                 }
-                if *engine.shutdown.lock() || !engine.is_online() {
+                if engine.ensure_available().is_err() || !engine.is_online() {
                     continue;
                 }
                 // 同一时刻只允许一轮核验：同一任务被并发核验只会互相 CAS 报错。

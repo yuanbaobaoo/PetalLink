@@ -27,11 +27,23 @@ const MAX_REPLAY_ROUNDS: i64 = 5;
 const ORPHAN_RESTART_MIN_AGE_MS: i64 = 24 * 60 * 60 * 1000;
 
 impl TaskRunner {
+    /// 争议路径不参与恢复和截止时间计算，解除隔离后由引擎重新唤醒。
+    fn allows_recovery(&self, task: &TransferTask) -> bool {
+        self.activity_gate
+            .read()
+            .as_ref()
+            .is_none_or(|gate| gate.allows_recovery(task.relative_path.as_deref()))
+    }
+
     /// 将保存了远端结果 ID 的 RestartRequired 恢复为待核验状态。
     pub fn promote_ambiguous_restarts(&self) -> AppResult<usize> {
         let tasks = self.list_states(&[TransferState::RestartRequired])?;
         let mut promoted = 0usize;
-        for task in tasks.into_iter().filter(has_ambiguous_remote_write_result) {
+        for task in tasks
+            .into_iter()
+            .filter(has_ambiguous_remote_write_result)
+            .filter(|task| self.allows_recovery(task))
+        {
             let _activity = self.begin_activity(&task)?;
             let conn = self.db.lock();
             self.promote_restart_to_verifying(&conn, &task)?;
@@ -149,7 +161,7 @@ impl TaskRunner {
         }
         let tasks = self.list_states(&[TransferState::VerifyingRemote])?;
         let mut summary = TaskRecoverySummary::default();
-        for task in tasks {
+        for task in tasks.into_iter().filter(|task| self.allows_recovery(task)) {
             // 核验可能串行执行较久，逐任务取时钟，避免本轮处理中跨过 deadline 后仍被跳过。
             let now = (self.now_ms)();
             if task
@@ -438,7 +450,7 @@ impl TaskRunner {
         let now = (self.now_ms)();
         let tasks = self.list_states(&[TransferState::WaitingForNetwork])?;
         let mut summary = TaskRecoverySummary::default();
-        for task in tasks {
+        for task in tasks.into_iter().filter(|task| self.allows_recovery(task)) {
             // 只有到期任务才唤醒：一条任务的 deadline 不应把其它等待任务一起拉起来。
             if task
                 .next_retry_at
@@ -497,7 +509,7 @@ impl TaskRunner {
         let now = (self.now_ms)();
         let tasks = self.list_states(&[TransferState::BackingOff])?;
         let mut summary = TaskRecoverySummary::default();
-        for task in tasks {
+        for task in tasks.into_iter().filter(|task| self.allows_recovery(task)) {
             if task
                 .next_retry_at
                 .is_some_and(|next_retry_at| next_retry_at > now)
@@ -528,6 +540,7 @@ impl TaskRunner {
                 TransferState::WaitingForNetwork,
             ])?
             .into_iter()
+            .filter(|task| self.allows_recovery(task))
             .map(|task| task.next_retry_at.unwrap_or(now))
             .min())
     }
@@ -539,8 +552,17 @@ impl TaskRunner {
 
     /// 恢复启动时遗留的任务。
     pub async fn recover_startup(&self) -> AppResult<StartupRecoverySummary> {
+        self.recover_startup_matching(|_| true).await
+    }
+
+    /// 分组前排除隔离任务，避免去重时误改尚未核验身份的旧任务。
+    pub(crate) async fn recover_startup_matching(
+        &self,
+        mut include: impl FnMut(&TransferTask) -> bool,
+    ) -> AppResult<StartupRecoverySummary> {
         // 同一路径优先保留最新任务，旧重复行必须先收敛为可解释状态。
         let mut tasks = self.list_states(&[TransferState::Pending, TransferState::Running])?;
+        tasks.retain(|task| include(task));
         tasks.sort_by(|left, right| {
             right
                 .created_at

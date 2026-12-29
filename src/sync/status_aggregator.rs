@@ -7,12 +7,19 @@ use rusqlite::{params, Connection};
 
 use crate::data::repository::{sync_status, transfer_direction};
 use crate::error::{AppError, AppResult};
-use crate::sync::state::{FailedItem, SyncGlobalState};
+use crate::sync::state::{EngineLifecycle, FailedItem, SyncGlobalState};
 use crate::sync::transfer_state::TransferState;
 
 /// SQLite 中没有持久化来源的运行时状态。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuntimeStatus {
+    /// 服务是否可用，独立于周期是否繁忙。
+    pub lifecycle: EngineLifecycle,
+    /// 引擎初始化失败或恢复等待原因。
+    pub engine_error: Option<String>,
+    /// 暂停同步的目录，解除冲突后由下一轮扫描移除。
+    pub isolated_paths: Vec<String>,
+
     pub editing: u64,
     pub is_running: bool,
     pub last_sync_time: Option<i64>,
@@ -33,6 +40,9 @@ impl From<&SyncGlobalState> for RuntimeStatus {
     /// 从完整全局状态中提取运行时字段。
     fn from(state: &SyncGlobalState) -> Self {
         Self {
+            lifecycle: state.lifecycle,
+            engine_error: state.engine_error.clone(),
+            isolated_paths: state.isolated_paths.clone(),
             editing: state.editing,
             is_running: state.is_running,
             last_sync_time: state.last_sync_time,
@@ -51,6 +61,9 @@ impl From<&SyncGlobalState> for RuntimeStatus {
 impl RuntimeStatus {
     /// 即使数据库快照失败，也要保持生命周期门状态准确。
     pub(crate) fn apply_to(&self, state: &mut SyncGlobalState) {
+        state.lifecycle = self.lifecycle;
+        state.engine_error.clone_from(&self.engine_error);
+        state.isolated_paths.clone_from(&self.isolated_paths);
         state.editing = self.editing;
         state.is_running = self.is_running;
         state.last_sync_time = self.last_sync_time;
@@ -75,6 +88,11 @@ pub struct StatusAggregator {
 }
 
 impl StatusAggregator {
+    /// 已持有发布屏障时，即使统计查询失败也能按序发布服务故障。
+    pub(crate) fn allocate_revision(&self) -> u64 {
+        self.next_revision.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
     /// 串行化跨 Engine 替换的版本分配与状态发布。
     pub(crate) fn lock_publication(&self) -> MutexGuard<'_, ()> {
         self.publication.lock()
@@ -188,7 +206,7 @@ impl StatusAggregator {
         let total = total as u64;
         let failed = failed as u64;
         let conflict = conflict as u64;
-        let revision = self.next_revision.fetch_add(1, Ordering::Relaxed) + 1;
+        let revision = self.allocate_revision();
 
         // 数据库事实与调用方提供的运行时字段合成一个权威快照。
         Ok(SyncGlobalState {
@@ -202,6 +220,9 @@ impl StatusAggregator {
             transfer_failed: transfer_failed as u64,
             failed_items,
             conflict,
+            lifecycle: runtime.lifecycle,
+            engine_error: runtime.engine_error,
+            isolated_paths: runtime.isolated_paths,
             editing: runtime.editing,
             is_running: runtime.is_running,
             last_sync_time: runtime.last_sync_time,

@@ -1,6 +1,7 @@
 <!-- 任务队列弹窗（v2：440×580，stat-pill 统计条 + 方向 tile 任务行），单列表含上传/下载/删除与目录同步作业 -->
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
+import { useSyncStore } from "@/stores/sync";
 import { useTransferStore } from "@/stores/transfer";
 import { useFolderSyncStore } from "@/stores/folderSync";
 import { FOLDER_SYNC_JOB_STATE, isActiveFolderSyncJob } from "@/api/folderSync";
@@ -31,6 +32,8 @@ import type { PopupItem } from "@/components/mate";
 import { formatFileSize } from "@/utils/format";
 import { extractErrorMessage, formatUserMessage } from "@/utils/error";
 
+// 目录队列等待原因来自同步服务快照。
+const sync = useSyncStore();
 // 传输 store
 const transfer = useTransferStore();
 // 目录同步作业 store
@@ -472,7 +475,13 @@ function folderJobMetaOf(job: FolderSyncJob): { icon: string; label: string; col
  * @param job - 目录同步作业
  */
 function folderJobDetail(job: FolderSyncJob): string {
-  if (job.state === FOLDER_SYNC_JOB_STATE.QUEUED) return "等待开始";
+  if (job.state === FOLDER_SYNC_JOB_STATE.QUEUED) {
+    if (sync.lifecycle === "failed") return "同步服务已停止，请在状态栏重启";
+    if (sync.lifecycle === "starting") return sync.engineError || "等待同步服务就绪";
+    if (sync.isRunning) return "等待当前同步周期结束";
+    if (sync.waitingNetwork) return "等待网络恢复";
+    return "等待开始";
+  }
   if (job.state === FOLDER_SYNC_JOB_STATE.PLANNING) {
     return job.planned_total > 0
       ? `已投递 ${job.enqueued}/${job.planned_total} 项`

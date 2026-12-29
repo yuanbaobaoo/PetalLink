@@ -152,7 +152,12 @@ impl SyncEngine {
         let snapshot = match snapshot_result {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                runtime.apply_to(&mut self.state.lock());
+                let mut state = self.state.lock();
+                runtime.apply_to(&mut state);
+                if state.lifecycle == crate::sync::state::EngineLifecycle::Failed {
+                    state.revision = self.status_aggregator.allocate_revision();
+                    let _ = self.state_tx.send(state.clone());
+                }
                 return Err(error);
             }
         };

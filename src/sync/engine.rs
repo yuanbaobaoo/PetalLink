@@ -12,6 +12,9 @@ use tokio::sync::broadcast;
 
 /// 过滤、补全并去重同步动作。
 mod action_filters;
+/// 双端对齐仅作用于选中对象。
+mod alignment;
+pub use alignment::AlignOutcome;
 /// 读取和提交云端树缓存。
 mod cache;
 /// 同名冲突的用户决策操作。
@@ -22,6 +25,8 @@ mod coordination;
 mod cycle;
 /// 目录同步作业队列与 worker。
 mod folder_queue;
+/// 源目录身份隔离与任务准入。
+mod identity;
 /// 管理引擎启动、监听器和关闭流程。
 mod lifecycle;
 /// 串行发布带版本号的运行时状态。
@@ -177,10 +182,14 @@ pub struct SyncEngine {
     mass_delete_approved: AtomicBool,
     schedule_revision: AtomicU64,
     started: AtomicBool,
+    /// 目录消费者退出时立即关闭新作业入口。
+    folder_worker_alive: AtomicBool,
     online_check: Arc<dyn Fn() -> bool + Send + Sync>,
     request_network_failure_reporter: Arc<dyn Fn() -> bool + Send + Sync>,
     known_waiting_count: Mutex<Option<(u64, u64)>>,
     activity: Arc<ActivityTracker>,
+    /// 只在身份恢复后重放启动时被隔离的原任务和原修订，禁止重放已在执行的新任务。
+    deferred_startup_tasks: Mutex<HashMap<i64, i64>>,
     background_scheduled: AtomicBool,
     /// 连续增量刷新计数。达 INCREMENTAL_FORCED_FULL_THRESHOLD 后强制一次全量 BFS，
     /// 纠正增量无法处理的改名/移动/新建文件累积偏差。全量后归零。

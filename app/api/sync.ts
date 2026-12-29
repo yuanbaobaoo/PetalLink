@@ -9,6 +9,9 @@ export type {
 } from "./generated";
 import type { SyncGlobalState } from "./generated";
 
+// 与 Rust 服务生命周期保持一致。
+const ENGINE_STATES = new Set(["stopped", "starting", "ready", "degraded", "failed", "stopping"]);
+
 /**
  * 判断动态值是否为可安全表示的非负整数。
  */
@@ -17,7 +20,7 @@ function isNonNegativeInteger(value: unknown): value is number {
 }
 
 /**
- * 校验来自 Tauri 事件的完整 v5 权威快照。
+ * 校验来自 Tauri 事件的完整同步快照。
  *
  * 不接受缺字段或 revision=0 的默认对象，避免把“刷新信号”误当成真实状态。
  */
@@ -26,6 +29,10 @@ export function isSyncGlobalState(value: unknown): value is SyncGlobalState {
   if (typeof value !== "object" || value === null) return false;
   // 事件载荷只在本函数内按动态键读取。
   const state = value as Record<string, unknown>;
+  // 生命周期和隔离详情必须随同一版本的快照到达。
+  if (typeof state.lifecycle !== "string" || !ENGINE_STATES.has(state.lifecycle)) return false;
+  if (state.engine_error !== null && typeof state.engine_error !== "string") return false;
+  if (!Array.isArray(state.isolated_paths) || !state.isolated_paths.every((path) => typeof path === "string")) return false;
   // 所有计数器必须是可精确表示的非负整数。
   const counters = [
     "revision",

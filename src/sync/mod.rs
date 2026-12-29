@@ -6,6 +6,8 @@
 pub mod cloud_tree;
 /// 处理本地与云端并发修改冲突。
 pub mod conflict;
+/// 约束覆盖下载的目标身份与同步基线。
+mod download_guard;
 /// 编排同步周期、状态发布与生命周期。
 pub mod engine;
 /// 执行规划动作并桥接持久传输任务。

@@ -17,6 +17,8 @@ mod free_up;
 mod import_files;
 /// 平台集成与应用维护命令。
 pub(crate) mod platform;
+/// 单文件手动对齐。
+mod sync_align;
 /// 同步控制命令。
 mod sync_control;
 /// 同步状态查询命令。
@@ -31,6 +33,7 @@ pub use folder_sync::*;
 pub use free_up::*;
 pub use import_files::*;
 pub use platform::*;
+pub use sync_align::*;
 pub use sync_control::*;
 pub use sync_status::*;
 pub use transfer::*;

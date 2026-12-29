@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::data::repository::sync_status;
 use crate::drive::models::DriveFile;
 use crate::mount::manager::LocalFileEntry;
 use crate::sync::state::{SyncAction, SyncActionType};
@@ -89,6 +90,52 @@ impl SyncPlanner {
         actions
     }
 
+    /// 三方版本决策不传播删除，手动与自动对齐共享相同的方向和冲突规则。
+    pub fn plan_existing_file(
+        &self,
+        rel_path: &str,
+        local: &LocalFileEntry,
+        cloud: &DriveFile,
+        db: &DbSnapshotEntry,
+    ) -> Option<SyncAction> {
+        let local_changed = is_local_changed(local, db);
+        let cloud_changed = is_cloud_changed(cloud, db);
+        if local_changed && cloud_changed {
+            Some(SyncAction {
+                action_type: SyncActionType::CreateConflictCopy,
+                relative_path: Some(rel_path.to_string()),
+                file_id: cloud.id.clone().into(),
+                parent_file_id: None,
+                local_path: Some(local.absolute_path.to_string_lossy().to_string()),
+                cloud_file: Some(cloud.clone()),
+                reason: Some("三方都存在，本地/云端均已修改 → 冲突".to_string()),
+            })
+        } else if local_changed {
+            Some(SyncAction {
+                action_type: SyncActionType::Upload,
+                relative_path: Some(rel_path.to_string()),
+                file_id: cloud.id.clone().into(),
+                parent_file_id: None,
+                local_path: Some(local.absolute_path.to_string_lossy().to_string()),
+                // Update 必须携带规划时远端版本，执行前据此拒绝覆盖并发修改。
+                cloud_file: Some(cloud.clone()),
+                reason: Some("本地已修改 → 上传".to_string()),
+            })
+        } else if cloud_changed {
+            Some(SyncAction {
+                action_type: SyncActionType::Download,
+                relative_path: Some(rel_path.to_string()),
+                file_id: cloud.id.clone().into(),
+                parent_file_id: None,
+                local_path: Some(local.absolute_path.to_string_lossy().to_string()),
+                cloud_file: Some(cloud.clone()),
+                reason: Some("云端已修改 → 下载".to_string()),
+            })
+        } else {
+            None
+        }
+    }
+
     /// 单路径决策（对齐 dart `_decide`）。
     fn decide(&self, rel_path: &str, snap: &SyncSnapshot) -> Option<SyncAction> {
         let local = snap.local.get(rel_path);
@@ -169,42 +216,21 @@ impl SyncPlanner {
                     ),
                 });
             }
-            let local_changed = is_local_changed(local.unwrap(), db.unwrap());
-            let cloud_changed = is_cloud_changed(cloud.unwrap(), db.unwrap());
-            if local_changed && cloud_changed {
-                return Some(SyncAction {
-                    action_type: SyncActionType::CreateConflictCopy,
-                    relative_path: Some(rel_path.to_string()),
-                    file_id: cloud.unwrap().id.clone().into(),
-                    parent_file_id: None,
-                    local_path: Some(local.unwrap().absolute_path.to_string_lossy().to_string()),
-                    cloud_file: Some(cloud.unwrap().clone()),
-                    reason: Some("三方都存在，本地/云端均已修改 → 冲突".to_string()),
-                });
-            } else if local_changed {
-                return Some(SyncAction {
-                    action_type: SyncActionType::Upload,
-                    relative_path: Some(rel_path.to_string()),
-                    file_id: cloud.unwrap().id.clone().into(),
-                    parent_file_id: None,
-                    local_path: Some(local.unwrap().absolute_path.to_string_lossy().to_string()),
-                    // Update 必须携带规划时远端版本，执行前据此拒绝覆盖并发修改。
-                    cloud_file: Some(cloud.unwrap().clone()),
-                    reason: Some("本地已修改 → 上传".to_string()),
-                });
-            } else if cloud_changed {
-                return Some(SyncAction {
-                    action_type: SyncActionType::Download,
-                    relative_path: Some(rel_path.to_string()),
-                    file_id: cloud.unwrap().id.clone().into(),
-                    parent_file_id: None,
-                    local_path: Some(local.unwrap().absolute_path.to_string_lossy().to_string()),
-                    cloud_file: Some(cloud.unwrap().clone()),
-                    reason: Some("云端已修改 → 下载".to_string()),
-                });
-            } else {
-                return None; // 未变化 → skip
+            // 真实文件可能来自复制或重建索引。缺少可信的双端版本时不得覆盖任一方。
+            let (file, remote, base) = (local.unwrap(), cloud.unwrap(), db.unwrap());
+            if base.file_id != remote.id
+                || base.is_folder
+                || file.is_folder
+                || base.local_mtime.is_none()
+                || base.local_size.is_none()
+                || base.cloud_edited_time.is_none()
+                || remote.edited_time.is_none()
+                || matches!(base.status, sync_status::CLOUD_ONLY | sync_status::DELETED)
+            {
+                tracing::debug!(rel_path, "文件身份或版本不足，保留双方内容等待核验");
+                return None;
             }
+            return self.plan_existing_file(rel_path, file, remote, base);
         }
 
         // === 本地有内容 + 云端有 + 无 DB（首次记录兜底，不做动作，让 reconcile 补 DB）===

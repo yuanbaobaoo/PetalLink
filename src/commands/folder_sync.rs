@@ -34,7 +34,8 @@ pub async fn sync_folder_enqueue(
 #[tauri::command]
 #[specta::specta]
 pub fn sync_folder_jobs() -> AppResult<Vec<FolderSyncJob>> {
-    let engine = sync_engine()?;
+    let engine = super::try_sync_engine()
+        .ok_or_else(|| crate::error::AppError::generic("同步引擎不存在"))?;
     engine.list_folder_sync_jobs()
 }
 
@@ -42,7 +43,8 @@ pub fn sync_folder_jobs() -> AppResult<Vec<FolderSyncJob>> {
 #[tauri::command]
 #[specta::specta]
 pub async fn sync_folder_cancel(app: AppHandle, job_id: i64) -> AppResult<bool> {
-    let engine = sync_engine()?;
+    let engine = super::try_sync_engine()
+        .ok_or_else(|| crate::error::AppError::generic("同步引擎不存在"))?;
     let cancelled = engine.cancel_folder_sync_job(job_id)?;
     if cancelled {
         let _ = FolderSyncJobsChangedEvent.emit(&app);
@@ -61,7 +63,8 @@ pub fn sync_folder_clear(
     include_completed: bool,
     include_failed: bool,
 ) -> AppResult<usize> {
-    let engine = sync_engine()?;
+    let engine = super::try_sync_engine()
+        .ok_or_else(|| crate::error::AppError::generic("同步引擎不存在"))?;
     let removed = engine.clear_folder_sync_history(include_completed, include_failed)?;
     if removed > 0 {
         let _ = FolderSyncJobsChangedEvent.emit(&app);

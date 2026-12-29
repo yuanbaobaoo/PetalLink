@@ -119,7 +119,7 @@ impl TaskRunner {
                 }
                 // 先验证父目录边界，再判断目标是否仍为空占位符。
                 self.ensure_download_parent(local_path)?;
-                match std::fs::metadata(local_path) {
+                match std::fs::symlink_metadata(local_path) {
                     Ok(metadata) if metadata.is_dir() => {
                         return Err(PreflightFailure::validation("下载目标不能是目录"));
                     }
@@ -172,6 +172,16 @@ impl TaskRunner {
                         "更新下载目标已变化或缺少版本快照，需要重新规划",
                     ));
                 }
+                // 历史任务可能用已经改过的文件构造快照，恢复时必须重新核对上次成功基线。
+                crate::sync::download_guard::validate_update(
+                    &self.db.lock(),
+                    rel,
+                    task.file_id.as_deref().unwrap_or_default(),
+                    local_path,
+                    task.source_mtime.unwrap_or_default(),
+                    metadata.len() as i64,
+                )
+                .map_err(|error| PreflightFailure::local_changed(error.to_string()))?;
             }
             _ => {
                 return Err(PreflightFailure::validation(
@@ -275,14 +285,19 @@ impl TaskRunner {
             "传输前检查未通过"
         );
         let current_state = task.state_kind().map_err(transition_error)?;
-        if current_state == TransferState::Failed && failure.target == TransferState::Failed {
+        if current_state == failure.target
+            && matches!(
+                current_state,
+                TransferState::Failed | TransferState::RestartRequired
+            )
+        {
             let updated = {
                 let conn = self.db.lock();
                 repository::patch_transfer_in_state(
                     &conn,
                     task.id,
                     task.state_revision,
-                    TransferState::Failed,
+                    current_state,
                     failure.patch(failure.target == TransferState::Failed),
                 )
                 .map_err(transition_error)?

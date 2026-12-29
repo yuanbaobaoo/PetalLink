@@ -28,7 +28,6 @@ pub fn find_by_file_id(conn: &Connection, file_id: &str) -> AppResult<Option<Syn
 
 /// 按本地相对路径查询同步记录（0/1 条为正常，多条说明历史遗留歧义）。
 /// 与 `load_all` 一致排除 `.hwcloud_` 内部文件记录；rename 身份核验的点查入口。
-#[cfg(target_os = "linux")]
 pub fn find_by_local_path(conn: &Connection, local_path: &str) -> AppResult<Vec<SyncItem>> {
     let mut stmt = db_err!(
         "查询",

@@ -77,12 +77,17 @@ export const commands = {
 	// 逐源独立复制，任一源失败不阻塞其余源；全部复制完后后台触发一次全量同步周期，
 	// command 不等待上传完成即返回，传输进度经传输队列实时可见。
 	driveImportFiles: (sourcePaths: string[], targetRelPath: string) => __TAURI_INVOKE<ImportFilesResult>("drive_import_files", { sourcePaths, targetRelPath }),
+	// 重新安装失败的同步服务，保留原挂载和队列。
+	syncRestartEngine: () => __TAURI_INVOKE<null>("sync_restart_engine"),
+	// 仅重新核验本地目录身份，避免从异常提示触发全盘写入。
+	syncRecheckDirectories: () => __TAURI_INVOKE<null>("sync_recheck_directories"),
+	// 对齐一个挂载目录下的文件，返回实际决策。
+	syncAlignFile: (fileId: string, relPath: string) => __TAURI_INVOKE<AlignOutcome>("sync_align_file", { fileId, relPath }),
 	// 触发云端树全量刷新与同步周期。
 	syncManualRefresh: () => __TAURI_INVOKE<null>("sync_manual_refresh"),
 	// 检查文件是否可安全释放本地空间。
 	syncCheckSafeFreeUp: (relPath: string, fileId: string) => __TAURI_INVOKE<FreeUpCheckResult>("sync_check_safe_free_up", { relPath, fileId }),
-	// 查询文件本地同步状态（供前端删除确认用）。
-	// 返回 "folder" | "synced" | "placeholder" | "not_synced"
+	// 查询文件本地状态，打开已有内容时禁止重新下载。
 	syncCheckFileLocalStatus: (fileId: string) => __TAURI_INVOKE<FileLocalStatus>("sync_check_file_local_status", { fileId }),
 	// 批量查询文件同步状态（供前端文件列表状态列展示用）。
 	// 未挂载同步目录时回退到仅 DB 状态判断。
@@ -247,6 +252,19 @@ export const TRANSFER_OPERATION = {"CREATE":0,"CREATE_FOLDER":7,"DELETE":4,"DOWN
 export const TRANSFER_STATE = {"BACKING_OFF":3,"CANCELED":8,"COMPLETED":6,"FAILED":7,"PENDING":0,"RESTART_REQUIRED":5,"RUNNING":1,"VERIFYING_REMOTE":4,"WAITING_FOR_NETWORK":2} as const;
 
 // 类型
+// 区分已完成与已投递，避免把入队误报为同步成功。
+export type AlignOutcome =
+// 双方均与基线一致。
+"current" |
+// 上传任务已投递。
+"upload_queued" |
+// 下载任务已投递。
+"download_queued" |
+// 已安全保留冲突版本。
+"conflict_saved" |
+// 同路径已有活动任务。
+"busy";
+
 // 应用配置。
 // 默认值：concurrency=6, pollIntervalSec=60（0=关闭自动刷新）, debounceSec=3。
 export type AppConfig = {
@@ -352,6 +370,21 @@ export type DriveFile = {
 	thumbnail_link: string | null,
 };
 
+// 引擎服务状态，空闲与未启动必须可区分。
+export type EngineLifecycle =
+// 尚未安装同步服务。
+"stopped" |
+// 初始化或等待首次云端追平。
+"starting" |
+// 同步服务已就绪。
+"ready" |
+// 部分目录隔离，其他路径继续处理。
+"degraded" |
+// 启动或必要后台服务失败。
+"failed" |
+// 正在关闭活动准入。
+"stopping";
+
 // 失败项详情（前端失败项弹窗用）
 export type FailedItem = {
 	// 相对路径（取自 sync_items.local_path）
@@ -373,13 +406,15 @@ export type FileListResult = {
 };
 
 // 文件在本地挂载目录中的可观察同步状态。
-// 前四个取值描述「本地事实」，后三个来自 `transfer_queue` 的在途事实：
+// 文件与目录状态描述「本地事实」，后三个来自 `transfer_queue` 的在途事实：
 // 文件列表必须能直接回答「谁在传、谁在确认、谁失败了」，而不是让用户去传输队列里猜。
 export type FileLocalStatus =
 // 本地项是目录。
 "folder" |
 // 本地真实文件与成功同步基线一致。
 "synced" |
+// 本地文件已修改或尚无可信成功版本。
+"modified" |
 // 本地项是按需下载占位文件。
 "placeholder" |
 // 本地不存在可信同步文件。
@@ -589,6 +624,12 @@ export type SyncGlobalState = SyncGlobalState_Serialize | SyncGlobalState_Deseri
 
 // 同步全局状态（对齐 dart SyncGlobalState，供 UI 透传）
 export type SyncGlobalState_Deserialize = {
+	// 服务是否可用，独立于周期是否繁忙。
+	lifecycle: EngineLifecycle,
+	// 引擎初始化失败或恢复等待原因。
+	engine_error: string | null,
+	// 暂停同步的目录，解除冲突后由下一轮扫描移除。
+	isolated_paths: string[],
 	// 权威快照的进程内单调版本。
 	revision: number,
 	total: number,
@@ -637,6 +678,12 @@ export type SyncGlobalState_Deserialize = {
 
 // 同步全局状态（对齐 dart SyncGlobalState，供 UI 透传）
 export type SyncGlobalState_Serialize = {
+	// 服务是否可用，独立于周期是否繁忙。
+	lifecycle: EngineLifecycle,
+	// 引擎初始化失败或恢复等待原因。
+	engine_error: string | null,
+	// 暂停同步的目录，解除冲突后由下一轮扫描移除。
+	isolated_paths: string[],
 	// 权威快照的进程内单调版本。
 	revision: number,
 	total: number,

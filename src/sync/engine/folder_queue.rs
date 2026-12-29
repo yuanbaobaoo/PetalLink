@@ -11,13 +11,15 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::alignment::{AlignOutcome, Alignment};
+use crate::data::repository;
 use crate::data::repository::folder_sync_jobs::{self, FolderSyncJob};
 use crate::data::repository::{transfer_direction, TransferTask};
 use crate::error::{AppError, AppResult};
-use crate::sync::task_runner::TaskDisposition;
 use crate::sync::transfer_state::TransferOperation;
 
 use super::SyncEngine;
@@ -52,7 +54,12 @@ impl SyncEngine {
             return Err(AppError::generic("目录同步缺少云端目录 ID"));
         }
         crate::core::paths::validate_relative_path(rel_path, true)?;
-        self.ensure_cycle_active()?;
+        self.ensure_available()?;
+        self.check_path_allowed(rel_path)?;
+        if !self.folder_worker_alive.load(Ordering::Acquire) {
+            return Err(AppError::generic("目录同步服务不可用，请重新启动同步服务"));
+        }
+        let _activity = self.begin_external_activity()?;
         let now = chrono::Utc::now().timestamp_millis();
         let job = {
             let conn = self.db.lock();
@@ -121,61 +128,102 @@ impl SyncEngine {
 
     /// 启动目录同步 worker：串行消费排队作业，永不因引擎忙而丢弃。
     pub(crate) fn start_folder_sync_worker(self: &Arc<Self>) {
+        if self.folder_worker_alive.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let worker = self.clone();
+        let handle = tokio::spawn(async move { worker.consume_folder_jobs().await });
         let engine = self.clone();
-        // 关闭信号：引擎 shutdown 后 worker 退出，不再领取新作业。
-        let mut shutdown = self.shutdown_tx.subscribe();
         tokio::spawn(async move {
-            loop {
-                if *shutdown.borrow() {
-                    return;
-                }
-                // 没有排队作业时等待唤醒或超时，不空转查库。
-                let has_queued = {
-                    let conn = engine.db.lock();
-                    folder_sync_jobs::list_active(&conn)
-                        .map(|jobs| {
-                            jobs.iter()
-                                .any(|job| job.state == folder_sync_jobs::job_state::QUEUED)
-                        })
-                        .unwrap_or(false)
-                };
-                if !has_queued {
-                    tokio::select! {
-                        _ = engine.folder_queue_changed.notified() => {}
-                        _ = tokio::time::sleep(Duration::from_secs(WORKER_IDLE_WAIT_SECS)) => {}
-                        _ = shutdown.changed() => return,
-                    }
-                    continue;
-                }
-                // 引擎正在跑同步周期时只等待，不报错、不丢作业。
-                let Some(folder_guard) = engine.try_begin_folder_sync_guard() else {
-                    tokio::time::sleep(Duration::from_millis(GUARD_RETRY_INTERVAL_MS)).await;
-                    continue;
-                };
-                let job = {
-                    let conn = engine.db.lock();
-                    folder_sync_jobs::take_next_queued(&conn, chrono::Utc::now().timestamp_millis())
-                        .ok()
-                        .flatten()
-                };
-                let Some(job) = job else {
-                    // 已被取消或并发领取：释放许可后重新等待。
-                    drop(folder_guard);
-                    engine.notify_folder_queue_changed();
-                    continue;
-                };
-                engine.run_folder_sync_job(&job).await;
-                drop(folder_guard);
-                // 作业结束后补齐待处理的周期请求（传输阶段被让路的周期在这里补跑）。
-                engine.notify_folder_queue_changed();
+            let result = handle.await;
+            engine.folder_worker_alive.store(false, Ordering::Release);
+            if !*engine.shutdown.lock() {
+                tracing::error!(?result, "目录同步服务异常退出");
+                engine.fail_service("目录同步服务异常退出，请重新启动同步服务".into());
             }
         });
+    }
+
+    /// 有限退避后仍无法访问作业表时发布故障，避免吞错后无限排队。
+    async fn consume_folder_jobs(self: Arc<Self>) {
+        let mut shutdown = self.shutdown_tx.subscribe();
+        let mut failures = 0u32;
+        loop {
+            if *shutdown.borrow() {
+                return;
+            }
+            // 领取和结算共用活动屏障，替换引擎必须等本次数据库写回完成。
+            let Ok(activity) = self.begin_external_activity() else {
+                return;
+            };
+            let next = if self.ensure_available().is_ok() && self.is_online() {
+                self.claim_folder_job()
+            } else {
+                Ok(None)
+            };
+            let delay = match next {
+                Ok(Some((job, guard))) => {
+                    failures = 0;
+                    self.notify_folder_queue_changed();
+                    self.run_folder_sync_job(&job).await;
+                    drop(guard);
+                    self.notify_folder_queue_changed();
+                    continue;
+                }
+                Ok(None) => {
+                    failures = 0;
+                    if *self.syncing.lock() {
+                        Duration::from_millis(GUARD_RETRY_INTERVAL_MS)
+                    } else {
+                        Duration::from_secs(WORKER_IDLE_WAIT_SECS)
+                    }
+                }
+                Err(error) => {
+                    failures += 1;
+                    tracing::warn!(%error,failures,"读取目录队列失败");
+                    if failures >= 5 {
+                        return;
+                    }
+                    super::recoverable_cycle_retry_delay(failures)
+                }
+            };
+            drop(activity);
+            tokio::select! {
+                _=self.folder_queue_changed.notified()=>{}
+                _=tokio::time::sleep(delay)=>{}
+                _=shutdown.changed()=>return,
+            }
+        }
+    }
+
+    /// 先确认有任务再拿目录许可，空队列不打断自动同步。
+    fn claim_folder_job(
+        self: &Arc<Self>,
+    ) -> AppResult<Option<(FolderSyncJob, super::FolderSyncGuard)>> {
+        if !folder_sync_jobs::list_active(&self.db.lock())?
+            .iter()
+            .any(|j| j.state == folder_sync_jobs::job_state::QUEUED)
+        {
+            return Ok(None);
+        }
+        let Some(guard) = self.try_begin_folder_sync_guard() else {
+            return Ok(None);
+        };
+        let job = folder_sync_jobs::take_next_queued(
+            &self.db.lock(),
+            chrono::Utc::now().timestamp_millis(),
+        )?;
+        Ok(job.map(|job| (job, guard)))
     }
 
     /// 执行单个作业：遍历投递，成功或失败都写回作业状态。
     async fn run_folder_sync_job(self: &Arc<Self>, job: &FolderSyncJob) {
         tracing::info!(job_id = job.id, rel = %job.rel_path, "目录同步作业开始规划");
         let result = self.plan_folder_sync(job).await;
+        // 关闭中保留 PLANNING，下一实例从头扫描并按传输意图去重。
+        if *self.shutdown.lock() {
+            return;
+        }
         let now = chrono::Utc::now().timestamp_millis();
         let outcome = {
             let conn = self.db.lock();
@@ -192,7 +240,9 @@ impl SyncEngine {
             }
         };
         if let Err(error) = outcome {
-            tracing::warn!(job_id = job.id, %error, "写回目录同步作业状态失败");
+            tracing::error!(job_id = job.id, %error, "写回目录同步作业状态失败");
+            self.fail_service("目录作业状态写入失败，请检查数据库并重试".into());
+            return;
         }
         // 修剪终态历史，避免长期运行后作业表无限增长。
         // 尽量不阻塞其它线程：拿不到锁就跳过本次修剪，下次作业再试。
@@ -204,7 +254,9 @@ impl SyncEngine {
         // 目录内容已变化：让前端刷新列表与状态。
         if let Err(error) = self.update_runtime_and_broadcast(|runtime| {
             runtime.content_changed = true;
-            runtime.last_sync_time = Some(now);
+            if result.is_ok() {
+                runtime.last_sync_time = Some(now);
+            }
         }) {
             tracing::warn!(%error, "目录同步完成后重算全局状态失败");
         }
@@ -216,7 +268,18 @@ impl SyncEngine {
             .mount
             .clone()
             .ok_or_else(|| AppError::generic("同步引擎尚未绑定挂载目录"))?;
-        let task_runner = self.task_runner()?;
+        self.ensure_available()?;
+        self.check_path_allowed(&job.rel_path)?;
+        // 持久作业跨越重启，不能向已经改名或更换身份的路径写入。
+        let expected = if job.rel_path.is_empty() {
+            self.root_folder_id()
+        } else {
+            self.cloud_path_to_id_get(&job.rel_path)
+        };
+        if expected.as_deref() != Some(&job.folder_id) {
+            return Err(AppError::generic("目录身份已变化或尚未确认，请刷新索引"));
+        }
+        self.task_runner()?;
         let dest_dir = crate::core::paths::safe_join_under(mount.mount_dir(), &job.rel_path, true)?;
 
         // 1. BFS 读取云端子树（跳过规则与全局扫描保持一致）。
@@ -229,75 +292,126 @@ impl SyncEngine {
             "目录同步作业：云端子树读取完成"
         );
 
-        // 2. 本地缺的目录先建出来，保证后续下载有落点。
-        tokio::fs::create_dir_all(&dest_dir).await.ok();
+        // 完整扫描之前不创建云端文件。符号链接及同名不同类型的目标一律拒绝。
+        self.check_job(job)?;
+        crate::sync::hydration::validate_safe_parent_chain(
+            mount.mount_dir(),
+            &dest_dir.join(".probe"),
+            true,
+        )?;
+        if !job.rel_path.is_empty() {
+            crate::sync::download_guard::check_owner(&dest_dir, &job.folder_id)?;
+        }
+        tokio::fs::create_dir_all(&dest_dir)
+            .await
+            .map_err(|e| AppError::generic(format!("创建目标目录失败：{e}")))?;
+        let mut local_files = self.scan_local_files(&dest_dir).await?;
+        let mut plans = Vec::new();
+        let mut issues = Vec::new();
         for sub in &cloud_folders {
             let path = crate::core::paths::safe_join_under(&dest_dir, sub, false)?;
-            let _ = tokio::fs::create_dir_all(path).await;
+            let rel = join_relative(&job.rel_path, sub);
+            self.check_path_allowed(&rel)?;
+            let id = &folder_rel_to_id[sub];
+            crate::sync::download_guard::check_owner(&path, id)?;
+            if repository::find_by_local_path(&self.db.lock(), &rel)?
+                .iter()
+                .any(|r| !r.is_folder || r.file_id != *id)
+            {
+                return Err(AppError::generic(format!("目录身份发生变化：{rel}")));
+            }
+            tokio::fs::create_dir_all(&path)
+                .await
+                .map_err(|e| AppError::generic(format!("创建目录失败：{e}")))?;
         }
-
-        // 3. 扫描本地真实文件（排除临时文件与占位符）。
-        let local_files = self.scan_local_files(&dest_dir).await;
-
-        // 4. 计算差异。
-        let cloud_map: HashMap<String, crate::drive::models::DriveFile> = cloud_files
-            .iter()
-            .map(|(relative, file)| (relative.clone(), file.clone()))
-            .collect();
-        let to_download: Vec<(String, crate::drive::models::DriveFile)> = cloud_files
-            .into_iter()
-            .filter(|(relative, _)| !local_files.contains_key(relative))
-            .collect();
-        let to_upload: Vec<(String, PathBuf)> = local_files
-            .into_iter()
-            .filter(|(relative, _)| !cloud_map.contains_key(relative))
-            .collect();
-        let total = (to_download.len() + to_upload.len()) as i64;
-        {
-            let conn = self.db.lock();
-            folder_sync_jobs::set_planned_total(&conn, job.id, total)?;
-        }
-        tracing::info!(
-            job_id = job.id,
-            download = to_download.len(),
-            upload = to_upload.len(),
-            "目录同步作业：差异计算完成"
-        );
-
-        // 5. 为本地独有文件补建云端父目录链。
-        let mut folder_ids = folder_rel_to_id;
-        self.ensure_cloud_folders(&job.folder_id, &to_upload, &cloud_folders, &mut folder_ids)
-            .await;
-
-        // 6. 逐个投递任务：入队即返回，执行交给后台调度。
-        let mut enqueued = 0_i64;
-        for (subrel, file) in &to_download {
-            if let Some(task) = self.download_task(job, &dest_dir, subrel, file) {
-                enqueued += self.dispatch_folder_task(&task_runner, task);
-                self.publish_folder_progress(job.id, enqueued);
+        // 同名文件通过三方决策处理；冲突和无基线项不会被静默跳过。
+        for (sub, file) in cloud_files {
+            local_files.remove(&sub);
+            let rel = join_relative(&job.rel_path, &sub);
+            match self.plan_alignment(&rel, &file).await {
+                Ok(Alignment::Current) => {}
+                Ok(Alignment::Busy) => issues.push(format!("{rel} 已有活动任务")),
+                Ok(plan) => plans.push(plan),
+                Err(error) => issues.push(format!("{rel}：{error}")),
             }
         }
-        for (subrel, local_path) in &to_upload {
-            let parent_subrel = parent_subrel_of(subrel);
-            let parent_id = if parent_subrel.is_empty() {
-                Some(job.folder_id.clone())
-            } else {
-                folder_ids.get(&parent_subrel).cloned()
-            };
-            let Some(parent_id) = parent_id else {
-                tracing::warn!(
-                    job_id = job.id,
-                    subrel = %subrel,
-                    parent = %parent_subrel,
-                    "目录同步作业：云端父目录缺失，文件延期以避免上传到错误层级"
-                );
+        // 有旧基线却不在实时清单中的对象可能已被删除，禁止按新文件重新上传。
+        let mut to_upload = Vec::new();
+        for (sub, path) in local_files {
+            let rel = join_relative(&job.rel_path, &sub);
+            self.check_path_allowed(&rel)?;
+            if self.has_missing_cloud_baseline(&job.rel_path, &sub, &folder_rel_to_id)? {
+                issues.push(format!("{rel} 云端已缺失，保留本地文件"));
+                continue;
+            }
+            let task = self.upload_task(job, &sub, &path)?;
+            to_upload.push((sub, task));
+        }
+        let total = (plans.len() + to_upload.len()) as i64;
+        self.check_job(job)?;
+        folder_sync_jobs::set_planned_total(&self.db.lock(), job.id, total)?;
+        self.notify_folder_queue_changed();
+        let mut folder_ids = folder_rel_to_id;
+        self.ensure_cloud_folders(job, &to_upload, &cloud_folders, &mut folder_ids)
+            .await?;
+        for (sub, mut task) in to_upload {
+            let Some(parent) = folder_ids.get(&parent_subrel_of(&sub)) else {
+                issues.push(format!("{sub} 的云端父目录不可用"));
                 continue;
             };
-            let task = self.upload_task(job, subrel, local_path, &parent_id);
-            enqueued += self.dispatch_folder_task(&task_runner, task);
-            self.publish_folder_progress(job.id, enqueued);
+            task.parent_file_id = Some(parent.clone());
+            plans.push(Alignment::Transfer(Box::new(task)));
+        }
+        // 按实际准入结果计数，取消或关闭后停止投递。
+        let mut enqueued = 0;
+        for plan in plans {
+            self.check_job(job)?;
+            match self.dispatch_alignment(plan).await {
+                Ok(AlignOutcome::Busy) => issues.push("同路径任务尚未完成".into()),
+                Ok(_) => {
+                    enqueued += 1;
+                    self.publish_folder_progress(job.id, enqueued);
+                }
+                Err(error) => issues.push(error.to_string()),
+            }
+        }
+        if let Some(first) = issues.first() {
+            folder_sync_jobs::set_enqueued(&self.db.lock(), job.id, enqueued)?;
+            return Err(AppError::generic(format!(
+                "已处理 {enqueued} 项，{} 项未投递。{first}",
+                issues.len()
+            )));
         }
         Ok(enqueued)
+    }
+
+    /// 中断恢复时重新确认作业仍归当前 worker 所有。
+    fn check_job(&self, job: &FolderSyncJob) -> AppResult<()> {
+        self.ensure_available()?;
+        if !folder_sync_jobs::get(&self.db.lock(), job.id)?
+            .is_some_and(|j| j.state == folder_sync_jobs::job_state::PLANNING)
+        {
+            return Err(AppError::generic("目录作业已取消"));
+        }
+        Ok(())
+    }
+
+    /// 仅当文件和缺失祖先均无同步记录时允许自动补建。
+    fn has_missing_cloud_baseline(
+        &self,
+        root: &str,
+        sub: &str,
+        folders: &HashMap<String, String>,
+    ) -> AppResult<bool> {
+        let conn = self.db.lock();
+        let mut part = sub;
+        while !part.is_empty() && !folders.contains_key(part) {
+            if !repository::find_by_local_path(&conn, &join_relative(root, part))?.is_empty() {
+                return Ok(true);
+            }
+            part = part.rsplit_once('/').map_or("", |(parent, _)| parent);
+        }
+        Ok(false)
     }
 
     /// 按步长把「已投递 N 项」写回作业行并通知前端。
@@ -335,12 +449,15 @@ impl SyncEngine {
         let mut queue: std::collections::VecDeque<(String, String)> =
             std::collections::VecDeque::new();
         queue.push_back((folder_id.to_string(), String::new()));
+        let mut seen = std::collections::HashSet::new();
+        let mut paths = std::collections::HashSet::new();
         while let Some((id, path)) = queue.pop_front() {
+            if !seen.insert(id.clone()) {
+                return Err(AppError::generic("云端目录结构重复，已停止规划"));
+            }
             self.ensure_cycle_active()?;
             let _operation = self.begin_external_activity()?;
-            let children = crate::commands::FILES_API
-                .list_all(Some(id.as_str()))
-                .await?;
+            let children = self.files_api.list_all(Some(id.as_str())).await?;
             for child in children {
                 if skip_matcher.should_skip(&child.name) {
                     continue;
@@ -351,6 +468,9 @@ impl SyncEngine {
                 } else {
                     format!("{path}/{}", child.name)
                 };
+                if !paths.insert(subrel.clone()) {
+                    return Err(AppError::generic(format!("云端路径不唯一：{subrel}")));
+                }
                 if child.is_folder() {
                     cloud_folders.push(subrel.clone());
                     folder_rel_to_id.insert(subrel.clone(), child.id.clone());
@@ -364,26 +484,27 @@ impl SyncEngine {
     }
 
     /// 扫描本地真实文件（相对路径 → 绝对路径）。
-    async fn scan_local_files(&self, dest_dir: &Path) -> HashMap<String, PathBuf> {
+    async fn scan_local_files(&self, dest_dir: &Path) -> AppResult<HashMap<String, PathBuf>> {
         let skip_matcher = self.skip_matcher();
         let base = dest_dir.to_path_buf();
         tokio::task::spawn_blocking(move || {
             let mut out = HashMap::new();
-            let _ = scan_dir_for_real_files(&base, &base, &skip_matcher, &mut out);
-            out
+            scan_dir_for_real_files(&base, &base, &skip_matcher, &mut out)?;
+            Ok::<_, std::io::Error>(out)
         })
         .await
-        .unwrap_or_default()
+        .map_err(|e| AppError::generic(format!("本地扫描中断：{e}")))?
+        .map_err(|e| AppError::generic(format!("本地目录未完整读取，已停止对齐：{e}")))
     }
 
     /// 为本地独有文件补建缺失的云端父目录链。
     async fn ensure_cloud_folders(
         self: &Arc<Self>,
-        root_folder_id: &str,
-        to_upload: &[(String, PathBuf)],
+        job: &FolderSyncJob,
+        to_upload: &[(String, TransferTask)],
         cloud_folders: &[String],
         folder_ids: &mut HashMap<String, String>,
-    ) {
+    ) -> AppResult<()> {
         // 收集所有需要上传的文件所缺的祖先目录。
         let mut missing_dirs: BTreeSet<String> = BTreeSet::new();
         for (subrel, _) in to_upload {
@@ -407,7 +528,7 @@ impl SyncEngine {
             let parent_rel = parent_subrel_of(dir_rel);
             // 克隆为自有字符串：后续要写回 folder_ids，不能同时持有它的借用。
             let parent_id = if parent_rel.is_empty() {
-                Some(root_folder_id.to_string())
+                Some(job.folder_id.clone())
             } else {
                 folder_ids.get(&parent_rel).cloned()
             };
@@ -419,10 +540,7 @@ impl SyncEngine {
                 );
                 continue;
             };
-            if let Err(error) = self.ensure_cycle_active() {
-                tracing::warn!(%error, "目录同步作业：引擎已停止，中止补建目录");
-                return;
-            }
+            self.check_job(job)?;
             // 先用（可能复用的）父目录快照做同名判定，命中就直接复用，不必 POST。
             let cached_existing = match self
                 .find_cached_child_folder(&mut children_cache, &parent_id, dir_name)
@@ -445,9 +563,10 @@ impl SyncEngine {
                 continue;
             }
             let create_result = {
-                let _operation = self.begin_external_activity().ok();
+                self.check_job(job)?;
+                let _operation = self.begin_external_activity()?;
                 // 快照已证明同名目录不存在，这里只发一次 POST；失败仍走 409 容错复核。
-                crate::commands::FILES_API
+                self.files_api
                     .create_folder_once(dir_name, Some(&parent_id), &parent_id)
                     .await
             };
@@ -462,7 +581,7 @@ impl SyncEngine {
                 }
                 Err(error) if matches!(error.drive_status(), Some(400 | 409)) => {
                     // 已存在同名目录时按 409 容错，避免整棵子树延期。
-                    if let Ok(list) = crate::commands::FILES_API.list_all(Some(&parent_id)).await {
+                    if let Ok(list) = self.files_api.list_all(Some(&parent_id)).await {
                         if let Some(existing) = list
                             .iter()
                             .find(|child| child.is_folder() && child.name == dir_name)
@@ -479,6 +598,7 @@ impl SyncEngine {
                 }
             }
         }
+        Ok(())
     }
 
     /// 在父目录子项快照里查找同名目录，快照过期或缺失时重新遍历一次。
@@ -498,7 +618,7 @@ impl SyncEngine {
             .get(parent_id)
             .is_some_and(|(_, at)| at.elapsed().as_secs() < PARENT_CHILDREN_TTL_SECS);
         if !fresh {
-            let listed = crate::commands::FILES_API.list_all(Some(parent_id)).await?;
+            let listed = self.files_api.list_all(Some(parent_id)).await?;
             cache.insert(parent_id.to_string(), (listed, Instant::now()));
         }
         Ok(cache.get(parent_id).and_then(|(children, _)| {
@@ -509,100 +629,31 @@ impl SyncEngine {
         }))
     }
 
-    /// 构造云端独有文件的下载任务。
-    fn download_task(
-        &self,
-        job: &FolderSyncJob,
-        dest_dir: &Path,
-        subrel: &str,
-        file: &crate::drive::models::DriveFile,
-    ) -> Option<TransferTask> {
-        let dest = crate::core::paths::safe_join_under(dest_dir, subrel, false).ok()?;
-        // 本地已有内容时按「更新」处理，保留版本对比语义。
-        let is_update = std::fs::metadata(&dest)
-            .ok()
-            .is_some_and(|metadata| metadata.is_file() && metadata.len() > 0);
-        Some(TransferTask {
-            direction: if is_update {
-                transfer_direction::DOWNLOAD_UPDATE
-            } else {
-                transfer_direction::DOWNLOAD
-            },
-            file_id: Some(file.id.clone()),
-            local_path: Some(dest.to_string_lossy().into_owned()),
-            name: file.name.clone(),
-            total_size: file.size,
-            created_at: chrono::Utc::now().timestamp_millis(),
-            relative_path: Some(join_relative(&job.rel_path, subrel)),
-            parent_file_id: file
-                .parent_folder
-                .as_ref()
-                .and_then(|parents| parents.first().cloned()),
-            operation: Some(i32::from(if is_update {
-                TransferOperation::DownloadUpdate
-            } else {
-                TransferOperation::Download
-            })),
-            source_mtime: None,
-            source_size: None,
-            expected_cloud_edited_time: file.edited_time.map(|time| time.timestamp_millis()),
-            ..TransferTask::fresh_intent()
-        })
-    }
-
     /// 构造本地独有文件的上传任务。
     fn upload_task(
         &self,
         job: &FolderSyncJob,
         subrel: &str,
         local_path: &Path,
-        parent_id: &str,
-    ) -> TransferTask {
-        // 任务快照必须固定源大小与 mtime，执行前会再次校验。
-        let metadata = std::fs::metadata(local_path).ok();
-        let file_size = metadata
-            .as_ref()
-            .map(|metadata| metadata.len() as i64)
-            .unwrap_or(0);
-        let source_mtime = metadata
-            .as_ref()
-            .and_then(crate::core::fs_meta::metadata_mtime_ms);
-        TransferTask {
+    ) -> AppResult<TransferTask> {
+        // 在创建云端父目录之前固定快照，拒绝把不可读文件当作零字节新文件。
+        let snapshot = crate::sync::hydration::inspect_destination(local_path)?
+            .ok_or_else(|| AppError::generic("本地文件已消失或变成占位，请重新扫描"))?;
+        Ok(TransferTask {
             direction: transfer_direction::UPLOAD,
             file_id: None,
             local_path: Some(local_path.to_string_lossy().into_owned()),
             name: subrel.rsplit('/').next().unwrap_or(subrel).to_string(),
-            total_size: file_size,
+            total_size: snapshot.size,
             created_at: chrono::Utc::now().timestamp_millis(),
             relative_path: Some(join_relative(&job.rel_path, subrel)),
-            parent_file_id: Some(parent_id.to_string()),
+            parent_file_id: None,
             operation: Some(i32::from(TransferOperation::Create)),
-            source_mtime,
-            source_size: Some(file_size),
+            source_mtime: Some(snapshot.mtime),
+            source_size: Some(snapshot.size),
             expected_cloud_edited_time: None,
             ..TransferTask::fresh_intent()
-        }
-    }
-
-    /// 投递一个任务：入队成功即启动后台执行，绝不在此等待传输完成。
-    fn dispatch_folder_task(
-        self: &Arc<Self>,
-        task_runner: &Arc<crate::sync::task_runner::TaskRunner>,
-        task: TransferTask,
-    ) -> i64 {
-        match task_runner.enqueue(task) {
-            Ok(enqueued) => {
-                // 被同路径活动意图阻塞时不重复调度，避免自相踩踏。
-                if enqueued.disposition != TaskDisposition::BlockedByActiveIntent {
-                    self.spawn_background_retry(enqueued.task_id);
-                }
-                1
-            }
-            Err(error) => {
-                tracing::warn!(%error, "目录同步作业：投递传输任务失败");
-                0
-            }
-        }
+        })
     }
 }
 
@@ -640,6 +691,12 @@ fn scan_dir_for_real_files(
         let name = entry.file_name().to_string_lossy().to_string();
         if skip_matcher.should_skip(&name) {
             continue;
+        }
+        if file_type.is_symlink() {
+            return Err(std::io::Error::other(format!(
+                "拒绝跟随符号链接：{}",
+                path.display()
+            )));
         }
         if file_type.is_dir() {
             scan_dir_for_real_files(base, &path, skip_matcher, out)?;
@@ -692,5 +749,14 @@ mod tests {
     fn parent_relative_path_is_derived_from_last_segment() {
         assert_eq!(parent_subrel_of("a/b/c.txt"), "a/b");
         assert_eq!(parent_subrel_of("c.txt"), "");
+    }
+
+    /// 扫描失败不能解释成空目录。
+    #[test]
+    fn missing_scan_root_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("missing");
+        let matcher = crate::mount::skip::SkipMatcher::new(&[]);
+        assert!(scan_dir_for_real_files(&root, &root, &matcher, &mut HashMap::new()).is_err());
     }
 }
