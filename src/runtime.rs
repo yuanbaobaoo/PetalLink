@@ -702,18 +702,24 @@ pub(crate) fn install_runtime_with_mount(
     })
 }
 
-/// 收束状态后通过 Tauri 的平台安全路径重启。
-///
-/// Tauri 会在 Linux 解析 AppImage 原始路径，并在 macOS 按 `Info.plist`
-/// 解析 bundle 内的真实可执行文件。但 macOS 上更新刚替换 `.app` 后，内置
-/// 实现对新二进制的直接 spawn 可能静默失败（错误只进 stderr，进程仍退出），
-/// 表现为「更新后应用关闭却没有重新拉起」。因此 macOS 先调度分离的延迟
-/// 拉起器：待旧进程退出后经 LaunchServices `open` 启动 bundle（与用户手动
-/// 打开等价），再走 Tauri 退出路径形成双保险；`open` 对已运行实例幂等。
+/// macOS 包只经 LaunchServices 拉起一次；辅助进程创建失败时才走 Tauri。
 pub fn relaunch(app: &AppHandle) {
+    // 配置变更、更新与清缓存可能同时请求重启，同一进程只允许安排一次。
+    static REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if REQUESTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
     crate::platform::activation::mark_restarting();
     #[cfg(target_os = "macos")]
-    schedule_delayed_bring_up();
+    if let Some(bundle) = current_app_bundle_path() {
+        match schedule_bundle_restart(&bundle) {
+            Ok(()) => {
+                app.exit(0);
+                return;
+            }
+            Err(error) => tracing::warn!(%error, "无法调度包重启，改用 Tauri 重启"),
+        }
+    }
     app.request_restart();
 }
 
@@ -730,31 +736,29 @@ fn current_app_bundle_path() -> Option<std::path::PathBuf> {
     }
 }
 
-/// 调度旧进程退出后的延迟拉起器（分离进程，父进程随即退出，由系统收养）。
+/// 以旧进程实际退出为交接点。路径仅作为位置参数传入，超时宁可停止也不并发拉起。
 #[cfg(target_os = "macos")]
-fn schedule_delayed_bring_up() {
-    let Some(bundle) = current_app_bundle_path() else {
-        tracing::info!("非 bundle 运行，跳过更新后延迟拉起器");
-        return;
-    };
-    // POSIX 单引号转义：路径内单引号按 '"'"' 拼接。
-    let quoted = format!("'{}'", bundle.to_string_lossy().replace('\'', "'\\''"));
-    let spawn_result = std::process::Command::new("/bin/sh")
+fn schedule_bundle_restart(bundle: &std::path::Path) -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+    Command::new("/bin/sh")
         .arg("-c")
-        .arg(format!("sleep 1.5 && open -a {quoted}"))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-    match spawn_result {
-        Ok(_) => tracing::info!(
-            bundle = %bundle.display(),
-            "已调度更新后延迟拉起器：1.5s 后经 open 启动"
-        ),
-        Err(error) => {
-            tracing::warn!(%error, "调度更新后延迟拉起器失败，仅依赖 Tauri 内置重启");
-        }
-    }
+        .arg(
+            r#"i=0
+while kill -0 "$1" 2>/dev/null; do
+  i=$((i+1))
+  [ "$i" -le 300 ] || exit 1
+  sleep 0.1
+done
+exec /usr/bin/open "$2""#,
+        )
+        .arg("petallink-restart")
+        .arg(std::process::id().to_string())
+        .arg(bundle)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok(())
 }
 
 /// 若已配置同步目录且引擎未启动，则构造并启动 SyncEngine + 状态桥接。

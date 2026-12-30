@@ -833,13 +833,16 @@ async fn manual_download_advances_observed_version_without_advancing_success_bas
         engine.load_db_snapshot().unwrap()[rel].cloud_edited_time,
         Some(22)
     );
-    assert!(engine.observe_download_version(rel, &old).is_err());
+    assert!(engine.observe_remote_version(rel, &old).is_err());
     assert_eq!(
         engine.cloud_file_at(rel).unwrap().edited_time,
         fresh.edited_time
     );
     let mut other = fresh.clone();
     other.id = "other".into();
-    assert!(engine.observe_download_version(rel, &other).is_err());
+    assert!(engine.observe_remote_version(rel, &other).is_err());
     assert_eq!(engine.cloud_path_to_id_get(rel).as_deref(), Some("id"));
 }
+
+/// 复用隔离引擎，构造快照发布与历史任务恢复的交错现场。
+mod consistency;

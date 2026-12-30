@@ -79,6 +79,8 @@ pub enum TransferErrorKind {
     Unknown = 11,
     /// 目标目录存在同名但内容不一致的远端文件，等待用户选择处理方式。
     NameConflict = 12,
+    /// 期望版本已失效，必须先刷新远端快照再决定方向。
+    RemoteChanged = 13,
 }
 
 /// 乐观传输状态迁移被拒绝的原因。
@@ -183,6 +185,7 @@ impl_persistent_enum!(
         10 => TransferErrorKind::LocalChanged,
         11 => TransferErrorKind::Unknown,
         12 => TransferErrorKind::NameConflict,
+        13 => TransferErrorKind::RemoteChanged,
     ]
 );
 

@@ -120,6 +120,7 @@ pub fn run() {
 
     tracing::info!(
         bundle_id = constants::BUNDLE_IDENTIFIER,
+        pid = std::process::id(),
         version = constants::APP_VERSION,
         "PetalLink 启动中"
     );
@@ -177,6 +178,19 @@ pub fn run() {
             }
         })
         .setup(move |app| {
+            // 插件负责唤醒已运行的窗口。即使插件并发绑定失败，也绝不允许第二个写入者进入。
+            let support = core::config_store::support_dir()?;
+            match core::instance::acquire(&support) {
+                Ok(Some(lease)) => { app.manage(lease); }
+                Ok(None) => {
+                    tracing::warn!(pid = std::process::id(), "已有实例占用应用数据目录，退出重复进程");
+                    std::process::exit(0);
+                }
+                Err(error) => {
+                    tracing::error!(%error, "无法确认应用数据目录独占权，终止启动");
+                    return Err(error.into());
+                }
+            }
             ipc_builder.mount_events(app);
             // 最早阶段：根据 --hidden 参数设置 activationPolicy
             platform::activation::init_activation_policy();

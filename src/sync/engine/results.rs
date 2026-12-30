@@ -17,6 +17,20 @@ impl SyncEngine {
     ) -> AppResult<()> {
         use crate::sync::state::SyncActionType;
 
+        // 只有旧版待确认上传需要读内容；哈希计算不得占用数据库或云端缓存锁。
+        let pending_proofs: std::collections::HashMap<_, _> = actions
+            .iter()
+            .zip(results)
+            .filter(|(action, result)| result.success && action.action_type == SyncActionType::Skip)
+            .filter_map(|(action, _)| {
+                let rel = action.relative_path.as_deref()?;
+                let remote = action.cloud_file.as_ref()?;
+                let path = self.mount.as_ref()?.mount_dir().join(rel);
+                let proof = super::consistency::verify_pending_content(&path, remote)?;
+                Some((rel, proof))
+            })
+            .collect();
+
         // 修改缓存前先捕获显式目录子树并结算数据库记录；仅从内存移除结算成功的根路径。
         let delete_subtrees: std::collections::HashMap<String, (bool, Vec<String>)> = {
             let cloud_guard = self.cloud.lock();
@@ -134,18 +148,10 @@ impl SyncEngine {
             // `pending:<path>` 上传恢复：同路径有明确云端文件，并已重新读取本地元数据。
             if action.action_type == SyncActionType::Skip {
                 let pending_file_id = format!("{}{}", repository::PENDING_FILE_ID_PREFIX, rel);
-                let pending_exists = transaction
-                    .query_row(
-                        "SELECT EXISTS(
-                            SELECT 1 FROM sync_items WHERE file_id=?1 AND local_path=?2
-                         )",
-                        rusqlite::params![pending_file_id, rel],
-                        |row| row.get::<_, bool>(0),
-                    )
-                    .map_err(|error| {
-                        AppError::generic(format!("核验待确认同步基线失败：{error}"))
-                    })?;
-                if !pending_exists || action.cloud_file.is_none() {
+                let rows = repository::find_by_local_path(&transaction, rel)?;
+                if !matches!(rows.as_slice(), [row] if row.file_id == pending_file_id)
+                    || !pending_proofs.contains_key(rel.as_str())
+                {
                     continue;
                 }
             }
@@ -296,11 +302,10 @@ impl SyncEngine {
                                     ))
                                 })?;
                             if action.action_type == SyncActionType::Skip
-                                && cloud_file.is_some_and(|file| file.size != metadata.len() as i64)
+                                && pending_proofs.get(rel.as_str())
+                                    != Some(&(modified, metadata.len()))
                             {
-                                return Err(AppError::generic(format!(
-                                    "待确认上传的本地大小与云端结果不一致，拒绝收敛成功：{rel}"
-                                )));
+                                continue;
                             }
                             (Some(modified), Some(metadata.len() as i64))
                         }
@@ -412,6 +417,10 @@ impl SyncEngine {
         {
             let mut recently_deleted = self.recently_deleted_paths.lock();
             let mut cloud_guard = self.cloud.lock();
+            // 结构动作和内容动作共享发布代数，防止更早的候选树覆盖本轮结算。
+            if results.iter().any(|result| result.success) {
+                cloud_guard.changed();
+            }
             let state = &mut *cloud_guard;
             let cloud = &mut state.tree;
             let path_to_id = &mut state.path_to_id;
@@ -447,8 +456,17 @@ impl SyncEngine {
                         .insert(relative_path.clone(), chrono::Utc::now().timestamp_millis());
                     continue;
                 }
-                if result.success {
+                // Skip 仅核验既有数据，绝不能把规划阶段的旧观察写回云端索引。
+                if result.success && action.action_type != SyncActionType::Skip {
                     if let Some(file) = result.cloud_file.as_ref().or(action.cloud_file.as_ref()) {
+                        // 动作开始后可能已有新版本结算，迟到的结果不能回退同一文件。
+                        if !file.is_folder()
+                            && cloud.get(relative_path).is_some_and(|known| {
+                                known.id == file.id && known.edited_time > file.edited_time
+                            })
+                        {
+                            continue;
+                        }
                         if action.action_type == SyncActionType::MoveInCloud && file.is_folder() {
                             let existing_path = cloud
                                 .iter()

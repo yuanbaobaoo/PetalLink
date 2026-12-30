@@ -25,6 +25,7 @@ pub(super) fn validate_update(
     path: &Path,
     mtime: i64,
     size: i64,
+    expected_cloud_edited_time: Option<i64>,
 ) -> AppResult<()> {
     check_owner(path, id)?;
     let rows = repository::find_by_local_path(conn, rel)?;
@@ -43,6 +44,12 @@ pub(super) fn validate_update(
         return Err(AppError::generic(
             "本地文件存在未同步修改或版本无法确认，已保留原文件，请执行双端对齐",
         ));
+    }
+    // 任务可能在新上传提交前就已排队，执行时必须重新核对版本。
+    if expected_cloud_edited_time.is_none() || expected_cloud_edited_time < base.cloud_edited_time {
+        return Err(AppError::RemoteVersionChanged {
+            message: "下载版本缺失或早于已确认基线，等待重新核验".into(),
+        });
     }
     Ok(())
 }

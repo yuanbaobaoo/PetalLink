@@ -50,7 +50,7 @@ pub(super) fn is_path_blocking_state(state: TransferState) -> bool {
 }
 
 /// 按操作、路径、远程身份与源快照判断两任务是否同一意图。
-pub(super) fn same_transfer_intent(left: &TransferTask, right: &TransferTask) -> bool {
+pub(in crate::sync) fn same_transfer_intent(left: &TransferTask, right: &TransferTask) -> bool {
     if left.relative_path != right.relative_path
         || left.local_path != right.local_path
         || left.name != right.name
@@ -179,80 +179,18 @@ impl TaskRunner {
         // 在持久化入队前完成准入，避免独占路径许可释放后立即执行的 Pending 行绕过限制。
         let _enqueue_activity = self.begin_activity(task)?;
         // 同一路径只允许一个阻塞意图，重复请求复用已有任务。
-        let existing_or_task_id = {
+        let existing_or_task_id = (|| {
+            // 先取得 SQLite 写入权再读任务，跨连接也不能同时判空、各自插入。
             let conn = self.db.lock();
-            // 同路径任务按索引点查：入队是高频路径，整表扫描会退化成 O(n²)（D30）。
-            let path_tasks = match task.relative_path.as_deref() {
-                Some(relative_path) => repository::list_by_relative_path(&conn, relative_path)?,
-                None => Vec::new(),
-            };
-            let blocking = path_tasks
-                .iter()
-                .filter(|candidate| candidate.state_kind().is_ok_and(is_path_blocking_state))
-                .collect::<Vec<_>>();
-            // 按需下载不能通过重规划撤销尚未落云的本地上传。
-            if matches!(
-                task.operation_kind().ok().flatten(),
-                Some(TransferOperation::Download | TransferOperation::DownloadUpdate)
-            ) {
-                if let Some(upload) = path_tasks.iter().find(|candidate| {
-                    candidate.direction == repository::transfer_direction::UPLOAD
-                        && candidate.state_kind().is_ok_and(|state| {
-                            state.occupies_path(candidate.remote_result_file_id.as_deref())
-                        })
-                }) {
-                    return Ok(Admitted::Blocked(upload.id));
-                }
-            }
-            // 运行中或远端核验中的写入具有最高优先级，不能被重新规划覆盖。
-            if let Some(inflight) = blocking.iter().find(|candidate| {
-                candidate.state_kind().is_ok_and(|state| {
-                    matches!(
-                        state,
-                        TransferState::Running | TransferState::VerifyingRemote
-                    )
-                })
-            }) {
-                if same_transfer_intent(inflight, task) {
-                    Ok(ExistingOrInsertedTask::Existing(Box::new(
-                        (*inflight).clone(),
-                    )))
-                } else {
-                    Ok(ExistingOrInsertedTask::Blocked(inflight.id))
-                }
-            } else if let Some(ambiguous_restart) = path_tasks.iter().find(|candidate| {
-                candidate.state_kind() == Ok(TransferState::RestartRequired)
-                    && has_ambiguous_remote_write_result(candidate)
-            }) {
-                self.promote_restart_to_verifying(&conn, ambiguous_restart)
-                    .map(|task| ExistingOrInsertedTask::Existing(Box::new(task)))
-            } else if let Some(existing) = blocking
-                .iter()
-                .find(|candidate| same_transfer_intent(candidate, task))
-            {
-                Ok(ExistingOrInsertedTask::Existing(Box::new(
-                    (*existing).clone(),
-                )))
-            // 可恢复任务保留原 ID 并原子替换意图，便于审计历史连续。
-            } else if let Some(replannable) = blocking.first() {
-                self.replan_task(&conn, replannable, task)
-                    .map(|task| ExistingOrInsertedTask::Replanned(Box::new(task)))
-            } else if let Some(restart) = path_tasks
-                .iter()
-                .find(|candidate| candidate.state_kind() == Ok(TransferState::RestartRequired))
-            {
-                self.replan_task(&conn, restart, task)
-                    .map(|task| ExistingOrInsertedTask::Replanned(Box::new(task)))
-            } else if let Some(failed) = path_tasks
-                .iter()
-                .find(|candidate| candidate.state_kind() == Ok(TransferState::Failed))
-            {
-                // Failed 是自动任务的终态；保留任务行及可见错误作为路径屏障，显式重试复用该 ID。
-                Ok(ExistingOrInsertedTask::Blocked(failed.id))
-            } else {
-                repository::insert_transfer(&conn, task).map(ExistingOrInsertedTask::Inserted)
-            }
-        };
+            let transaction = rusqlite::Transaction::new_unchecked(
+                &conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )
+            .map_err(transition_error)?;
+            let decision = self.admit_in_transaction(&transaction, task)?;
+            transaction.commit().map_err(transition_error)?;
+            Ok(decision)
+        })();
         let existing_or_task_id = match existing_or_task_id {
             Ok(value) => value,
             Err(error) => {
@@ -269,6 +207,97 @@ impl TaskRunner {
             ExistingOrInsertedTask::Existing(existing)
             | ExistingOrInsertedTask::Replanned(existing) => Ok(Admitted::Runnable(existing)),
             ExistingOrInsertedTask::Blocked(task_id) => Ok(Admitted::Blocked(task_id)),
+        }
+    }
+
+    /// 查重、替换、歧义写入升级和插入共享事务，事务内禁止通知或等待网络。
+    fn admit_in_transaction(
+        &self,
+        transaction: &rusqlite::Transaction<'_>,
+        task: &TransferTask,
+    ) -> AppResult<ExistingOrInsertedTask> {
+        // 同路径任务按索引点查：入队是高频路径，整表扫描会退化成 O(n²)（D30）。
+        let path_tasks = match task.relative_path.as_deref() {
+            Some(relative_path) => repository::list_by_relative_path(transaction, relative_path)?,
+            None => Vec::new(),
+        };
+        let blocking = path_tasks
+            .iter()
+            .filter(|candidate| candidate.state_kind().is_ok_and(is_path_blocking_state))
+            .collect::<Vec<_>>();
+        // 按需下载不能通过重规划撤销尚未落云的本地上传。
+        if matches!(
+            task.operation_kind().ok().flatten(),
+            Some(TransferOperation::Download | TransferOperation::DownloadUpdate)
+        ) {
+            if let Some(upload) = path_tasks.iter().find(|candidate| {
+                candidate.direction == repository::transfer_direction::UPLOAD
+                    && candidate.state_kind().is_ok_and(|state| {
+                        state.occupies_path(candidate.remote_result_file_id.as_deref())
+                    })
+            }) {
+                return Ok(ExistingOrInsertedTask::Blocked(upload.id));
+            }
+        }
+        // 运行中或远端核验中的写入具有最高优先级，不能被重新规划覆盖。
+        if let Some(inflight) = blocking.iter().find(|candidate| {
+            candidate.state_kind().is_ok_and(|state| {
+                matches!(
+                    state,
+                    TransferState::Running | TransferState::VerifyingRemote
+                )
+            })
+        }) {
+            if same_transfer_intent(inflight, task) {
+                Ok(ExistingOrInsertedTask::Existing(Box::new(
+                    (*inflight).clone(),
+                )))
+            } else {
+                Ok(ExistingOrInsertedTask::Blocked(inflight.id))
+            }
+        } else if let Some(ambiguous_restart) = path_tasks.iter().find(|candidate| {
+            candidate.state_kind() == Ok(TransferState::RestartRequired)
+                && has_ambiguous_remote_write_result(candidate)
+        }) {
+            self.promote_restart_to_verifying(transaction, ambiguous_restart)
+                .map(|task| ExistingOrInsertedTask::Existing(Box::new(task)))
+        } else if let Some(existing) = blocking
+            .iter()
+            .find(|candidate| same_transfer_intent(candidate, task))
+        {
+            Ok(ExistingOrInsertedTask::Existing(Box::new(
+                (*existing).clone(),
+            )))
+        // 可恢复任务保留原 ID 并原子替换意图，便于审计历史连续。
+        } else if let Some(replannable) = blocking.first() {
+            self.replan_task(transaction, replannable, task)
+                .map(|task| ExistingOrInsertedTask::Replanned(Box::new(task)))
+        } else if let Some(restart) = path_tasks
+            .iter()
+            .find(|candidate| candidate.state_kind() == Ok(TransferState::RestartRequired))
+        {
+            // 增量索引尚未追上时，不能让同一过期下载引发“重规划 → 原样下载”循环。
+            if restart.error_kind_typed().map_err(transition_error)?
+                == Some(TransferErrorKind::RemoteChanged)
+                && restart.file_id == task.file_id
+                && restart.expected_cloud_edited_time == task.expected_cloud_edited_time
+                && matches!(
+                    task.operation_kind().map_err(transition_error)?,
+                    Some(TransferOperation::Download | TransferOperation::DownloadUpdate)
+                )
+            {
+                return Ok(ExistingOrInsertedTask::Blocked(restart.id));
+            }
+            self.replan_task(transaction, restart, task)
+                .map(|task| ExistingOrInsertedTask::Replanned(Box::new(task)))
+        } else if let Some(failed) = path_tasks
+            .iter()
+            .find(|candidate| candidate.state_kind() == Ok(TransferState::Failed))
+        {
+            // Failed 是自动任务的终态；保留任务行及可见错误作为路径屏障，显式重试复用该 ID。
+            Ok(ExistingOrInsertedTask::Blocked(failed.id))
+        } else {
+            repository::insert_transfer(transaction, task).map(ExistingOrInsertedTask::Inserted)
         }
     }
 
@@ -437,7 +466,7 @@ impl TaskRunner {
     /// 使用新意图重规划现有任务。
     fn replan_task(
         &self,
-        conn: &rusqlite::Connection,
+        transaction: &rusqlite::Transaction<'_>,
         current: &TransferTask,
         replacement: &TransferTask,
     ) -> AppResult<TransferTask> {
@@ -448,16 +477,13 @@ impl TaskRunner {
             .verify_attempt_count
             .max(replacement.verify_attempt_count);
         // 旧任务失效、转回 Pending 和替换意图字段必须在同一事务完成。
-        let transaction = conn
-            .unchecked_transaction()
-            .map_err(|error| AppError::generic(format!("开始任务重规划事务失败：{error}")))?;
         let current_state = current.state_kind().map_err(transition_error)?;
         // 已在重启态的任务直接复用，否则先留下旧意图被取代的状态记录。
         let restart = if current_state == TransferState::RestartRequired {
             current.clone()
         } else {
             repository::transition_transfer_in_transaction(
-                &transaction,
+                transaction,
                 current.id,
                 current.state_revision,
                 TransferState::RestartRequired,
@@ -478,7 +504,7 @@ impl TaskRunner {
         // 清空会让 promote_ambiguous_restarts 无法把任务升回核验态，同名碰撞检查又拒绝重复创建，
         // 任务就会陷入「重试 → 重规划 → 撞同名 → 再重启」的死循环。
         let pending = repository::transition_transfer_in_transaction(
-            &transaction,
+            transaction,
             restart.id,
             restart.state_revision,
             TransferState::Pending,
@@ -563,26 +589,23 @@ impl TaskRunner {
             )
             .map_err(|error| AppError::generic(format!("读取重规划任务失败：{error}")))?;
         update_compatibility_sync_status(
-            &transaction,
+            transaction,
             &replanned,
             repository::sync_status::SYNCING,
             None,
             None,
         )?;
-        transaction
-            .commit()
-            .map_err(|error| AppError::generic(format!("提交任务重规划事务失败：{error}")))?;
         Ok(replanned)
     }
 
     /// 将含歧义远端结果的重启任务提升为待核验。
     pub(super) fn promote_restart_to_verifying(
         &self,
-        conn: &rusqlite::Connection,
+        transaction: &rusqlite::Transaction<'_>,
         restart: &TransferTask,
     ) -> AppResult<TransferTask> {
-        repository::transition_transfer(
-            conn,
+        repository::transition_transfer_in_transaction(
+            transaction,
             restart.id,
             restart.state_revision,
             TransferState::VerifyingRemote,

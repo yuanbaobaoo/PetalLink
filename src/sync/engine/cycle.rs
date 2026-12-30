@@ -145,6 +145,7 @@ impl SyncEngine {
     /// 判断周期错误能否等待恢复后重试。
     pub(super) fn is_recoverable_cycle_error(error: &AppError) -> bool {
         match error {
+            AppError::CheckpointSuperseded => true,
             AppError::DriveApi {
                 status_code,
                 transport_kind,
@@ -427,6 +428,16 @@ impl SyncEngine {
             blocked_path_changes.extend(isolated);
             self.purge_deleted_tombstones_if_trusted(&blocked_path_changes)?;
 
+            // 在恢复尝试占用路径之前释放可证明失效的意图。路径争议和远端结果未决的写入保留。
+            if let Some(runner) = &self.task_runner {
+                runner.retire_superseded(|path| {
+                    let file = self.cloud_file_at(path)?;
+                    (!super::action_filters::is_blocked_path_identity(
+                        Some(path), Some(&file.id), &blocked_path_changes,
+                    )).then_some(file)
+                })?;
+            }
+
             let mut completed_recoveries = 0usize;
             let startup = request.contains(CycleRequest::STARTUP);
             if startup || !self.deferred_startup_tasks.lock().is_empty() {
@@ -565,8 +576,10 @@ impl SyncEngine {
         let local = self.scan_local().await?;
         self.ensure_cycle_active()?;
         let planning_activity = self.begin_external_activity()?;
-        let cloud = self.cloud.lock().tree.clone();
+        let mut cloud = self.cloud.lock().tree.clone();
         let mut db = self.load_db_snapshot()?;
+        // 先核验落后版本，防止以旧云树修复失败状态或反向覆盖刚上传的内容。
+        self.refresh_regressed_versions(&mut cloud, &db).await?;
 
         // 统计本地、云端与数据库差异。
         let local_in_cloud_not_db: Vec<&str> = local
@@ -694,6 +707,8 @@ impl SyncEngine {
         add_rescue_folder_recreations(&mut actions, &snapshot, &self.recently_deleted_paths.lock());
         filter_blocked_path_changes(&mut actions, blocked_path_changes);
 
+        // 移动匹配后再检查最终的递归删除范围，防止通过祖先绕过文件版本检查。
+        super::consistency::protect_unresolved_subtrees(&mut actions, &snapshot);
         // 云端删除必须先过安全闸门（空扫描 / 批量阈值 / 逐条本地复核 / 执行侧复核），
         // 任何一道不通过都会被降级为 Skip，绝不让「本地看不见」变成「删用户云端」。
         let blocked_cloud_deletes = self.guard_cloud_deletes(

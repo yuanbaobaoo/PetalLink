@@ -21,8 +21,24 @@ impl UploadApi {
         parent_id: Option<&str>,
         on_progress: Option<&ProgressFn>,
     ) -> AppResult<DriveFile> {
-        let size = reject_unsafe_large_update(file_id, file_path)?;
+        reject_unsafe_large_update(file_id, file_path)?;
         self.ensure_capacity_for(file_path).await?;
+        let file_bytes = tokio::fs::read(file_path)
+            .await
+            .map_err(|e| AppError::generic(format!("读取文件失败：{e}")))?;
+        self.send_update_bytes(file_id, file_path, parent_id, on_progress, &file_bytes)
+            .await
+    }
+
+    /// 发送已固定的请求内容，后续认证重放也不再读取可能被移动的源路径。
+    pub(super) async fn send_update_bytes(
+        &self,
+        file_id: &str,
+        file_path: &std::path::Path,
+        parent_id: Option<&str>,
+        on_progress: Option<&ProgressFn>,
+        file_bytes: &[u8],
+    ) -> AppResult<DriveFile> {
         let file_name = file_path
             .file_name()
             .and_then(|n| n.to_str())
@@ -30,10 +46,7 @@ impl UploadApi {
             .to_string();
         let boundary = format!("hwcloud_{}", chrono::Utc::now().timestamp_micros());
         let metadata = build_metadata_json(&file_name, parent_id);
-        let file_bytes = tokio::fs::read(file_path)
-            .await
-            .map_err(|e| AppError::generic(format!("读取文件失败：{e}")))?;
-        let body = build_multipart_related(&boundary, metadata.as_bytes(), &file_bytes);
+        let body = build_multipart_related(&boundary, metadata.as_bytes(), file_bytes);
         let url = format!("{}/files/{file_id}?uploadType=multipart", self.upload_base);
 
         let (resp, auth_replayed) = self
@@ -63,6 +76,7 @@ impl UploadApi {
         if let Some(cb) = on_progress {
             cb(1.0);
         }
+        let size = file_bytes.len() as u64;
         let completed = complete_upload_file(&json, size, Some(&file_name));
         if completed.is_none() {
             log_incomplete_final_body("PATCH 更新", &json, size, Some(&file_name));
@@ -83,6 +97,22 @@ impl UploadApi {
         on_progress: Option<&ProgressFn>,
     ) -> AppResult<DriveFile> {
         self.ensure_capacity_for(file_path).await?;
+        let file_bytes = tokio::fs::read(file_path)
+            .await
+            .map_err(|e| AppError::generic(format!("读取文件失败：{e}")))?;
+        self.send_small_bytes(file_path, parent_id, on_progress, &file_bytes)
+            .await
+    }
+
+    /// 发送已固定的请求内容，后续认证重放也不再读取可能被移动的源路径。
+    pub(super) async fn send_small_bytes(
+        &self,
+
+        file_path: &std::path::Path,
+        parent_id: Option<&str>,
+        on_progress: Option<&ProgressFn>,
+        file_bytes: &[u8],
+    ) -> AppResult<DriveFile> {
         let file_name = file_path
             .file_name()
             .and_then(|n| n.to_str())
@@ -90,10 +120,7 @@ impl UploadApi {
             .to_string();
         let boundary = format!("hwcloud_{}", chrono::Utc::now().timestamp_micros());
         let metadata = build_metadata_json(&file_name, parent_id);
-        let file_bytes = tokio::fs::read(file_path)
-            .await
-            .map_err(|e| AppError::generic(format!("读取文件失败：{e}")))?;
-        let body = build_multipart_related(&boundary, metadata.as_bytes(), &file_bytes);
+        let body = build_multipart_related(&boundary, metadata.as_bytes(), file_bytes);
         let url = format!("{}/files?uploadType=multipart", self.upload_base);
         let (resp, auth_replayed) = self
             .send_multipart_with_auth_replay(reqwest::Method::POST, &url, &boundary, &body)

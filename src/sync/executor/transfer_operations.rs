@@ -36,7 +36,7 @@ struct ExecutorTransferOperations {
 
 /// 确认上传源的类型、修改时间与大小仍匹配持久任务。
 pub(crate) fn verify_source_snapshot(task: &TransferTask, path: &std::path::Path) -> AppResult<()> {
-    let metadata = std::fs::metadata(path)
+    let metadata = std::fs::symlink_metadata(path)
         .map_err(|error| AppError::generic(format!("读取上传源失败：{error}")))?;
     if !metadata.is_file() || !task.matches_source_metadata(&metadata) {
         return Err(AppError::generic("本地上传源在执行前发生变化"));
@@ -363,22 +363,52 @@ impl TransferOperations for ExecutorTransferOperations {
                 let parent_id = task.parent_file_id.as_deref();
                 // 持久化会话即使偏移为零也必须走续传核验。
                 // 已持久化 session 的创建任务优先续传，不能退化为重复创建。
-                let upload_result = if operation == TransferOperation::Update {
-                    self.upload_api
-                        .upload_update(
+                // 远端只读核验和配额检查都可能耗时。小文件在请求前重新固定快照，
+                // 上传源移动时明确退出，已经发送的请求仍走远端核验流程。
+                let has_session = task
+                    .session_url
+                    .as_deref()
+                    .is_some_and(|url| !url.trim().is_empty());
+                let upload_result = if !has_session
+                    && task.total_size as u64
+                        <= crate::drive::upload_api::SAFE_EXISTING_UPDATE_MAX_BYTES
+                {
+                    let update_id = if operation == TransferOperation::Update {
+                        Some(
                             task.file_id
                                 .as_deref()
                                 .ok_or_else(|| AppError::generic("更新任务缺少 fileId"))?,
+                        )
+                    } else {
+                        None
+                    };
+                    let version = task
+                        .source_mtime
+                        .zip(task.source_size)
+                        .ok_or_else(|| AppError::generic("上传缺少源快照"))?;
+                    match self
+                        .upload_api
+                        .upload_snapshot(
+                            update_id,
                             &local_path,
                             parent_id,
                             Some(&on_progress),
+                            version,
                         )
-                        .await
-                } else if task
-                    .session_url
-                    .as_deref()
-                    .is_some_and(|url| !url.trim().is_empty())
-                {
+                        .await?
+                    {
+                        Some(file) => Ok(file),
+                        None => {
+                            return Err(TaskExecutionError::RestartRequired(
+                                "上传前本地文件已移动或内容发生变化".into(),
+                            ))
+                        }
+                    }
+                } else if operation == TransferOperation::Update {
+                    return Err(TaskExecutionError::RestartRequired(
+                        "覆盖上传不支持分片会话，保留原文件".into(),
+                    ));
+                } else if has_session {
                     let session = ResumeSession {
                         server_id: task.server_id.clone().unwrap_or_default(),
                         upload_id: task.upload_id.clone().unwrap_or_default(),
@@ -452,12 +482,7 @@ impl TransferOperations for ExecutorTransferOperations {
                 })
             }
             TransferOperation::Download | TransferOperation::DownloadUpdate => {
-                // 下载前准备父目录并保护可能被用户修改的占位符。
-                if let Some(parent) = local_path.parent() {
-                    tokio::fs::create_dir_all(parent)
-                        .await
-                        .map_err(|error| AppError::generic(format!("创建下载目录失败：{error}")))?;
-                }
+                // 父目录已按操作类型准入，不能在目录移动后重新创建旧路径。
                 self.mount
                     .backup_modified_placeholder_if_needed(&local_path)
                     .await?;
@@ -786,6 +811,7 @@ impl SyncExecutor {
                     Path::new(path),
                     mtime,
                     size,
+                    task.expected_cloud_edited_time,
                 ) {
                     return ActionResult::fail(error.to_string(), false);
                 }

@@ -119,6 +119,7 @@ impl HydrationService {
                 &dest,
                 snapshot.mtime,
                 snapshot.size,
+                record.as_ref().and_then(|base| base.cloud_edited_time),
             )?;
         }
 
@@ -156,7 +157,7 @@ impl HydrationService {
         )?;
         // 保持手动下载与下一轮本地监听使用同一份实时云端版本。
         if let Some(file) = &cloud_file {
-            self.engine.observe_download_version(&dest_rel, file)?;
+            self.engine.observe_remote_version(&dest_rel, file)?;
         }
         let task = build_download_task(
             file_id,

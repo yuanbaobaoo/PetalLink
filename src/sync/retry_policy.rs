@@ -89,6 +89,9 @@ pub fn classify_transfer_error(error: &AppError, context: RecoveryContext) -> Cl
                 context,
             )
         }
+        AppError::CheckpointSuperseded | AppError::RemoteVersionChanged { .. } => {
+            permanent(TransferErrorKind::RemoteChanged)
+        }
         AppError::Config { .. } | AppError::Generic { .. } => permanent(TransferErrorKind::Unknown),
     }
 }

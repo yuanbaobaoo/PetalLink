@@ -235,13 +235,12 @@ impl SyncEngine {
                                 .and_then(|parents| parents.first().cloned()),
                             name: cloud_file.name.clone(),
                             is_folder: previous.is_folder,
-                            size: cloud_file.size,
+                            // 路径恢复仅迁移身份，不得把并发云端编辑当作已下载的内容。
+                            size: previous.size,
                             local_size: previous.local_size,
                             sha256: previous.sha256.clone(),
                             local_mtime: previous.local_mtime,
-                            cloud_edited_time: cloud_file
-                                .edited_time
-                                .map(|time| time.timestamp_millis()),
+                            cloud_edited_time: previous.cloud_edited_time,
                             last_sync_time: previous.last_sync_time,
                             status: previous.status,
                             error_message: previous.error_message.clone(),

@@ -150,6 +150,7 @@ struct TransferErrorKindConstants {
     local_changed: i32,
     unknown: i32,
     name_conflict: i32,
+    remote_changed: i32,
 }
 
 /// 目录同步作业状态常量，供前端生成同源常量。
@@ -333,6 +334,7 @@ pub fn builder() -> Builder<Wry> {
                 local_changed: TransferErrorKind::LocalChanged as i32,
                 unknown: TransferErrorKind::Unknown as i32,
                 name_conflict: TransferErrorKind::NameConflict as i32,
+                remote_changed: TransferErrorKind::RemoteChanged as i32,
             },
         )
         // 现有 IPC 使用 number 承载文件大小、时间戳和 SQLite ID。

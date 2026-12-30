@@ -19,6 +19,8 @@ pub use alignment::AlignOutcome;
 mod cache;
 /// 同名冲突的用户决策操作。
 mod conflict_actions;
+/// 远端快照发布和传输收敛。
+mod consistency;
 /// 协调同步周期所有权与活动关闭屏障。
 mod coordination;
 /// 执行单次同步周期的阶段编排。
@@ -120,6 +122,8 @@ struct FailedRecordReconciliation {
 /// 必须整体加锁读写，任何安装/合并都是一次锁获取内的原子替换。
 #[derive(Default)]
 pub(crate) struct CloudCheckpointState {
+    /// 本进程内每次发布均递增。耗时刷新只允许替换构造它时读到的那一代。
+    revision: u64,
     pub tree: HashMap<String, DriveFile>,
     pub path_to_id: HashMap<String, String>,
     pub root_folder_id: Option<String>,

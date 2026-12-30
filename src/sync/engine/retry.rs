@@ -76,7 +76,11 @@ impl SyncEngine {
         tauri::async_runtime::spawn(async move {
             let _activity = activity;
             // 后端前置校验（稳定性窗口）在后台跑完再进入传输。
-            match task_runner.run_prepared(task_id, true).await {
+            let result = task_runner.run_prepared(task_id, true).await;
+            let completed = result
+                .as_ref()
+                .is_ok_and(|outcome| outcome.disposition == TaskDisposition::Completed);
+            match result {
                 Ok(outcome) => {
                     if outcome.disposition == TaskDisposition::RestartRequired {
                         engine.request_retry_replan_if_restart_required(task_id);
@@ -89,7 +93,13 @@ impl SyncEngine {
                                 .and_then(|task| task.relative_path)
                         };
                         if let Some(relative_path) = relative_path {
-                            engine.cloud_entry_insert(relative_path.clone(), cloud_file.clone());
+                            // 仅在路径仍属于本次落库的身份时发布，禁止晚到的上传响应倒退云树。
+                            if let Err(error) =
+                                engine.observe_remote_version(&relative_path, &cloud_file)
+                            {
+                                tracing::debug!(%error, "后台结算与当前索引不一致，等待重新规划");
+                                engine.request_cycle_background("retry-replan");
+                            }
                         }
                     }
                 }
@@ -98,6 +108,10 @@ impl SyncEngine {
                         tracing::warn!(task_id, %error, "后台重试任务失败");
                     }
                 }
+            }
+            // 活动任务曾挡住祖先目录移动时，释放后重新扫描；多个完成事件由周期协调器合并。
+            if completed && engine.state.lock().deferred_actions > 0 {
+                engine.request_cycle_background("local-watcher");
             }
             engine.notify_backoff_schedule_changed();
         });

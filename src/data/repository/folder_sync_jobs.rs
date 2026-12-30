@@ -19,7 +19,7 @@ pub mod job_state {
     pub const COMPLETED: i32 = 2;
     /// 执行失败。
     pub const FAILED: i32 = 3;
-    /// 用户取消。
+    /// 用户取消或同一目录后续成功作业已取代旧失败。
     pub const CANCELED: i32 = 4;
 }
 
@@ -212,14 +212,38 @@ pub fn set_enqueued(conn: &Connection, id: i64, enqueued: i64) -> AppResult<()> 
 
 /// 把作业标记为完成，并写入权威的已投递数量。
 pub fn mark_completed(conn: &Connection, id: i64, enqueued: i64, now: i64) -> AppResult<()> {
-    conn.execute(
-        "UPDATE folder_sync_jobs
+    // 只有本次规划确实完成后，才允许解除同一目录的历史失败提示。
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| AppError::generic(format!("开始目录作业结算失败：{e}")))?;
+    let completed = tx
+        .execute(
+            "UPDATE folder_sync_jobs
          SET state=?1, enqueued=?2, finished_at=?3, state_revision=state_revision+1
          WHERE id=?4 AND state=?5",
-        params![job_state::COMPLETED, enqueued, now, id, job_state::PLANNING],
-    )
-    .map_err(|error| AppError::generic(format!("完成目录同步作业失败：{error}")))?;
-    Ok(())
+            params![job_state::COMPLETED, enqueued, now, id, job_state::PLANNING],
+        )
+        .map_err(|error| AppError::generic(format!("完成目录同步作业失败：{error}")))?;
+    if completed == 1 {
+        // 保留原作业、失败原因与时间。只结束同 ID 同路径的旧提示，不触碰任何文件传输。
+        let resolved = tx
+            .execute(
+                "UPDATE folder_sync_jobs SET state=?1, state_revision=state_revision+1
+             WHERE id<?2 AND state=?3 AND (folder_id, rel_path) =
+                (SELECT folder_id, rel_path FROM folder_sync_jobs WHERE id=?2)",
+                params![job_state::CANCELED, id, job_state::FAILED],
+            )
+            .map_err(|e| AppError::generic(format!("归档旧目录同步失败记录失败：{e}")))?;
+        if resolved > 0 {
+            tracing::info!(
+                job_id = id,
+                resolved,
+                "同一目录重新规划成功，旧作业不再需要处理"
+            );
+        }
+    }
+    tx.commit()
+        .map_err(|e| AppError::generic(format!("提交目录作业结算失败：{e}")))
 }
 
 /// 把作业标记为失败并记录原因。
@@ -538,5 +562,34 @@ mod tests {
         assert!(take_next_queued(&conn, 8).unwrap().is_none());
         conn.execute("DROP TABLE folder_sync_jobs", []).unwrap();
         assert!(take_next_queued(&conn, 9).is_err());
+    }
+
+    /// 只有同 ID、同路径的新规划成功才归档旧失败，取消后的迟到完成没有权限。
+    #[test]
+    fn successful_replan_retires_only_older_failures_for_the_same_folder() {
+        let db = open_database();
+        let failed = |id: &str, path: &str| {
+            let row = enqueue(&db, id, path, 100).unwrap();
+            mark_failed(&db, row.id, "旧错误", 101).unwrap();
+            row.id
+        };
+        let old = failed("f", "docs");
+        let other_id = failed("g", "docs");
+        let other_path = failed("f", "archive");
+        let load = |id| get(&db, id).unwrap().unwrap();
+        let canceled = enqueue(&db, "f", "docs", 102).unwrap();
+        take_next_queued(&db, 103).unwrap();
+        cancel(&db, canceled.id, 104).unwrap();
+        mark_completed(&db, canceled.id, 0, 105).unwrap();
+        assert_eq!(load(old).state, job_state::FAILED);
+        let new = enqueue(&db, "f", "docs", 106).unwrap();
+        take_next_queued(&db, 107).unwrap();
+        mark_completed(&db, new.id, 0, 108).unwrap();
+        assert_eq!(load(new.id).state, job_state::COMPLETED);
+        assert_eq!(load(old).state, job_state::CANCELED);
+        assert_eq!(load(old).error_message.as_deref(), Some("旧错误"));
+        assert_eq!(load(old).finished_at, Some(101));
+        assert_eq!(load(other_id).state, job_state::FAILED);
+        assert_eq!(load(other_path).state, job_state::FAILED);
     }
 }

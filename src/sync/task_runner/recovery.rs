@@ -28,7 +28,7 @@ const ORPHAN_RESTART_MIN_AGE_MS: i64 = 24 * 60 * 60 * 1000;
 
 impl TaskRunner {
     /// 争议路径不参与恢复和截止时间计算，解除隔离后由引擎重新唤醒。
-    fn allows_recovery(&self, task: &TransferTask) -> bool {
+    pub(super) fn allows_recovery(&self, task: &TransferTask) -> bool {
         self.activity_gate
             .read()
             .as_ref()
@@ -46,7 +46,9 @@ impl TaskRunner {
         {
             let _activity = self.begin_activity(&task)?;
             let conn = self.db.lock();
-            self.promote_restart_to_verifying(&conn, &task)?;
+            let transaction = conn.unchecked_transaction().map_err(transition_error)?;
+            self.promote_restart_to_verifying(&transaction, &task)?;
+            transaction.commit().map_err(transition_error)?;
             promoted += 1;
         }
         if promoted > 0 {

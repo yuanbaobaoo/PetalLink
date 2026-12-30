@@ -8,6 +8,8 @@ use tokio::sync::Semaphore;
 
 /// 判定任务准入、去重与路径屏障。
 mod admission;
+/// 手动对齐与自动准入必须按同一份传输快照判定任务是否相同。
+pub(super) use admission::same_transfer_intent;
 /// 定义任务执行依赖与公开结果合同。
 mod contracts;
 /// 执行已准入任务并收敛恢复决策。
@@ -24,6 +26,8 @@ mod publication;
 mod recovery;
 /// 结算成功、重试、失败与取消状态。
 mod settlement;
+/// 已过期传输意图的安全回收。
+mod superseded;
 /// 用户对同名冲突与滞留任务的显式操作入口。
 mod user_actions;
 

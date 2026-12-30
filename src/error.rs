@@ -147,6 +147,14 @@ pub enum AppError {
         message: String,
     },
 
+    /// 并发写入已改变索引，调用方必须放弃候选树和对应游标。
+    #[error("云端索引在刷新期间已更新，请重新刷新")]
+    CheckpointSuperseded,
+
+    /// 传输途中远端已换版。旧意图必须废弃，不可原样重放。
+    #[error("{message}")]
+    RemoteVersionChanged { message: String },
+
     /// 通用错误（文件系统、序列化等）
     #[error("{message}")]
     Generic { message: String },
@@ -220,7 +228,10 @@ impl Serialize for AppError {
                 let _ = (required, remaining);
                 s.end()
             }
-            AppError::Generic { message } => {
+            AppError::CheckpointSuperseded => {
+                AppError::generic(self.to_string()).serialize(serializer)
+            }
+            AppError::Generic { message } | AppError::RemoteVersionChanged { message } => {
                 let mut s = serializer.serialize_struct("AppError", 5)?;
                 s.serialize_field("kind", "Generic")?;
                 s.serialize_field("code", &None::<&str>)?;

@@ -68,7 +68,9 @@ impl SyncPlanner {
                 if !snapshot.cloud_tree_trusted
                     && matches!(
                         action.action_type,
-                        SyncActionType::DeleteFromLocal | SyncActionType::DeleteFromCloud
+                        SyncActionType::DeleteFromLocal
+                            | SyncActionType::DeleteFromCloud
+                            | SyncActionType::BackupBeforeCloudDelete
                     )
                 {
                     tracing::warn!(
@@ -79,8 +81,7 @@ impl SyncPlanner {
                     continue;
                 }
                 // 过滤 Skip 类型（对齐 dart plan() 的 action.type != SyncActionType.skip 过滤）
-                // ★ 例外：携带 cloud_file 的 Skip 是 pending 占位项的收敛动作（上次失败实为成功），
-                //   必须放行到 engine，让其 upsert 真实 fileId + 清理 pending 孤儿行。
+                // 携带 cloud_file 的 Skip 交给结算层，只有内容验证通过才可替换待确认基线。
                 if action.action_type == SyncActionType::Skip && action.cloud_file.is_none() {
                     continue;
                 }
@@ -147,6 +148,14 @@ impl SyncPlanner {
         let cloud_exists = cloud.is_some();
         let db_exists = db.is_some();
 
+        // 回退的观察也不能用于恢复占位符或推断远端删除。目录级删除另做子树校验。
+        if cloud
+            .zip(db)
+            .is_some_and(|(remote, base)| version_regressed(remote, base))
+        {
+            return None;
+        }
+
         // === 文件夹 ===
         if cloud.map(|c| c.is_folder()).unwrap_or(false) {
             if !local_exists {
@@ -196,9 +205,7 @@ impl SyncPlanner {
 
         // === 三方都存在（文件）===
         if local_has_content && cloud_exists && db_exists {
-            // ★ pending: 占位项 + 云端已有 → 上次「失败」其实成功（如 308 误判），收敛为已同步。
-            // 用 Skip 携带真实 cloud_file：engine 结算时 upsert 真实 fileId + status=SYNCED +
-            // 清理 pending 孤儿行。避免重复上传（华为不查重）和 Download 覆盖（cloud_edited_time=None 误判）。
+            // 历史待确认上传与云端同名时，交给结算层核验内容，禁止按路径判定已同步。
             if db
                 .unwrap()
                 .file_id
@@ -211,9 +218,7 @@ impl SyncPlanner {
                     parent_file_id: None,
                     local_path: None,
                     cloud_file: Some(cloud.unwrap().clone()),
-                    reason: Some(
-                        "pending 占位项发现云端已有 → 收敛为已同步（上次失败实为成功）".to_string(),
-                    ),
+                    reason: Some("待确认上传存在同名云端文件，等待核验内容".to_string()),
                 });
             }
             // 真实文件可能来自复制或重建索引。缺少可信的双端版本时不得覆盖任一方。
@@ -468,6 +473,17 @@ pub fn is_local_changed(local: &LocalFileEntry, db: &DbSnapshotEntry) -> bool {
     false
 }
 
+/// 同一 fileId 的旧观察不能推翻更新的成功基线。只在两端都能提供版本时比较。
+pub(crate) fn version_regressed(cloud: &DriveFile, db: &DbSnapshotEntry) -> bool {
+    !db.is_folder
+        && !cloud.is_folder()
+        && cloud.id == db.file_id
+        && cloud
+            .edited_time
+            .zip(db.cloud_edited_time)
+            .is_some_and(|(time, confirmed)| time.timestamp_millis() < confirmed)
+}
+
 /// 云端是否变更（仅比较 editedTime，用云端时间为权威基准）。
 /// 对齐 dart `_isCloudChanged`。
 pub fn is_cloud_changed(cloud: &DriveFile, db: &DbSnapshotEntry) -> bool {
@@ -596,5 +612,60 @@ mod tests {
                 .map(|time| time.timestamp_millis()),
             Some(3_000)
         );
+    }
+
+    /// 批量写入后即使云端列表整批滞后也不能反向下载或制造冲突。
+    #[test]
+    fn stale_batch_is_parked_until_confirmed_and_untrusted_absence_is_not_deletion() {
+        let mut snapshot = SyncSnapshot {
+            local: HashMap::new(),
+            cloud: HashMap::new(),
+            db: HashMap::new(),
+            cloud_tree_trusted: true,
+            is_startup_resume: false,
+        };
+        for i in 0..14 {
+            let rel = format!("project/{i}.md");
+            let mut cloud = cloud_file(100);
+            cloud.id = format!("id-{i}");
+            snapshot.db.insert(
+                rel.clone(),
+                DbSnapshotEntry {
+                    file_id: cloud.id.clone(),
+                    local_mtime: Some(1_000),
+                    local_size: Some(12),
+                    cloud_edited_time: Some(200),
+                    status: repository::sync_status::SYNCED,
+                    is_folder: false,
+                },
+            );
+            snapshot.local.insert(
+                rel.clone(),
+                LocalFileEntry {
+                    relative_path: rel.clone(),
+                    absolute_path: PathBuf::from("/mount").join(&rel),
+                    size: 12,
+                    mtime: if i % 2 == 0 { 1_000 } else { 2_000 },
+                    is_folder: false,
+                    is_placeholder: false,
+                },
+            );
+            snapshot.cloud.insert(rel, cloud);
+        }
+        assert!(SyncPlanner.plan(&snapshot).is_empty());
+        for remote in snapshot.cloud.values_mut() {
+            remote.edited_time = chrono::DateTime::from_timestamp_millis(200);
+        }
+        let actions = SyncPlanner.plan(&snapshot);
+        assert_eq!(actions.len(), 7);
+        assert!(actions
+            .iter()
+            .all(|a| a.action_type == SyncActionType::Upload));
+        snapshot.cloud.clear();
+        snapshot.cloud_tree_trusted = false;
+        assert!(SyncPlanner.plan(&snapshot).iter().all(|a| !matches!(
+            a.action_type,
+            SyncActionType::DeleteFromLocal | SyncActionType::BackupBeforeCloudDelete
+        )));
     }
 }

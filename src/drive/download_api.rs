@@ -105,7 +105,11 @@ impl DownloadApi {
         if file_id.is_empty() {
             return Err(AppError::generic("下载 file_id 不能为空"));
         }
-        if let Some(parent) = dest_path.parent() {
+        // 只有新建下载可以创建父目录；携带原件快照的下载不能复活已移走的目录。
+        if let Some(parent) = dest_path
+            .parent()
+            .filter(|_| expectation.is_none_or(|e| e.destination_snapshot.is_none()))
+        {
             tokio::fs::create_dir_all(parent)
                 .await
                 .map_err(|error| AppError::generic(format!("创建下载目录失败：{error}")))?;
@@ -121,9 +125,9 @@ impl DownloadApi {
         if let Some(expectation) = expectation {
             if !matches_expectation(&remote, expectation) {
                 discard_resume_artifacts(dest_path);
-                return Err(AppError::generic(
-                    "云端文件版本已变化，当前下载任务已过期，请重新规划同步",
-                ));
+                return Err(AppError::RemoteVersionChanged {
+                    message: "云端文件版本已变化，当前下载任务已过期，请重新规划同步".to_owned(),
+                });
             }
         }
 
@@ -449,9 +453,9 @@ impl DownloadApi {
         };
         if current != *downloaded_version {
             discard_resume_artifacts(dest_path);
-            return Err(AppError::generic(
-                "下载期间云端文件发生变化，已丢弃旧断点并等待重新下载",
-            ));
+            return Err(AppError::RemoteVersionChanged {
+                message: "下载期间云端文件发生变化，已丢弃旧断点并等待重新下载".to_owned(),
+            });
         }
 
         verify_local_destination(dest_path, expectation)?;
@@ -672,7 +676,10 @@ fn cleanup_if_permanent(dest: &Path, error: &AppError) {
             status_code: Some(status),
             ..
         } => matches!(*status, 401 | 408 | 409 | 425 | 429 | 500..=599),
-        AppError::Config { .. } | AppError::QuotaExceeded { .. } => false,
+        AppError::CheckpointSuperseded
+        | AppError::RemoteVersionChanged { .. }
+        | AppError::Config { .. }
+        | AppError::QuotaExceeded { .. } => false,
     };
     if !should_keep {
         discard_resume_artifacts(dest);

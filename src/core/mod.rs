@@ -10,6 +10,8 @@ pub mod config;
 pub mod config_store;
 /// 文件系统元数据读取工具。
 pub mod fs_meta;
+/// 应用数据目录的进程间互斥。
+pub(crate) mod instance;
 /// 日志收集与文件保留。
 pub mod logging;
 /// 网络状态探测与发布。

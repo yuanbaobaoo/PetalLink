@@ -70,13 +70,14 @@ impl SyncEngine {
             return Err(AppError::generic("云端检查点不可信，拒绝发布恢复任务结果"));
         }
 
-        let (mut tree, mut path_to_id, root_folder_id, cursor) = {
+        let (mut tree, mut path_to_id, root_folder_id, cursor, revision) = {
             let cloud = self.cloud.lock();
             (
                 cloud.tree.clone(),
                 cloud.path_to_id.clone(),
                 cloud.root_folder_id.clone(),
                 cloud.cursor.clone(),
+                cloud.revision,
             )
         };
         for recovered_file in recovered {
@@ -100,6 +101,10 @@ impl SyncEngine {
                         "恢复结果类型与缓存稳定身份不一致：{}",
                         recovered_file.file.id
                     )));
+                }
+                // 核验结果可能晚于后续云端修改，不能用晚到的旧版本覆盖缓存或回迁路径。
+                if !existing.is_folder() && existing.edited_time > recovered_file.file.edited_time {
+                    return Err(AppError::CheckpointSuperseded);
                 }
                 if existing_path != &recovered_file.relative_path {
                     if recovered_file.file.is_folder() {
@@ -145,13 +150,7 @@ impl SyncEngine {
             .clone()
             .ok_or_else(|| AppError::generic("同步挂载尚未初始化，无法持久化云端检查点"))?;
         let absolute_mount = crate::core::paths::expand_tilde(&mount_dir);
-        if let Err(error) = cloud_tree::persist_cloud_checkpoint(&absolute_mount, &checkpoint) {
-            self.set_cloud_tree_trusted(false);
-            return Err(error);
-        }
-        self.last_checkpoint_persist_ms
-            .store(chrono::Utc::now().timestamp_millis(), Ordering::Relaxed);
-        self.install_cloud_checkpoint(checkpoint);
+        self.publish_checkpoint(checkpoint, revision, Some(&absolute_mount))?;
         tracing::info!(
             recovered = recovered.len(),
             "已将恢复任务的权威远端结果提交到云端检查点"
@@ -159,11 +158,11 @@ impl SyncEngine {
         Ok(())
     }
 
-    /// 手动对齐和按需下载的实时版本可能领先于 Changes。先合并同一对象的已知版本，
+    /// 后台上传、手动对齐和按需下载的实时版本可能领先于 Changes。先合并同一对象的已知版本，
     /// 防止落盘事件触发本地扫描后，旧云树重新投递刚被替换的版本。此处不推进游标或成功基线。
-    pub(crate) fn observe_download_version(&self, rel: &str, file: &DriveFile) -> AppResult<()> {
+    pub(crate) fn observe_remote_version(&self, rel: &str, file: &DriveFile) -> AppResult<()> {
         if file.is_folder() || file.size < 0 || file.edited_time.is_none() || file.id.is_empty() {
-            return Err(AppError::generic("缺少可信下载版本"));
+            return Err(AppError::generic("缺少可信远端版本"));
         }
         let mut cloud = self.cloud.lock();
         let (parent, name) = match rel.rsplit_once('/') {
@@ -194,6 +193,7 @@ impl SyncEngine {
             // 同一身份正在移动，不创建第二个索引位置。
             return Ok(());
         }
+        cloud.changed();
         cloud.path_to_id.insert(rel.into(), file.id.clone());
         cloud.tree.insert(rel.into(), file.clone());
         Ok(())
@@ -201,29 +201,38 @@ impl SyncEngine {
 
     /// 向云树插入条目。
     pub fn cloud_tree_insert(&self, rel: String, file: DriveFile) {
-        self.cloud.lock().tree.insert(rel, file);
+        let mut cloud = self.cloud.lock();
+        cloud.changed();
+        cloud.tree.insert(rel, file);
     }
 
     /// 向路径索引插入条目。
     pub fn path_to_id_insert(&self, rel: String, id: String) {
-        self.cloud.lock().path_to_id.insert(rel, id);
+        let mut cloud = self.cloud.lock();
+        cloud.changed();
+        cloud.path_to_id.insert(rel, id);
     }
 
     /// 原子写入一条云端条目及其路径索引（上传/建目录成功后的增量合并）。
     pub fn cloud_entry_insert(&self, rel: String, file: DriveFile) {
         let mut cloud = self.cloud.lock();
+        cloud.changed();
         cloud.path_to_id.insert(rel.clone(), file.id.clone());
         cloud.tree.insert(rel, file);
     }
 
     /// 从云树移除条目。
     pub fn cloud_tree_remove(&self, rel: &str) {
-        self.cloud.lock().tree.remove(rel);
+        let mut cloud = self.cloud.lock();
+        cloud.changed();
+        cloud.tree.remove(rel);
     }
 
     /// 从路径索引移除条目。
     pub fn path_to_id_remove(&self, rel: &str) {
-        self.cloud.lock().path_to_id.remove(rel);
+        let mut cloud = self.cloud.lock();
+        cloud.changed();
+        cloud.path_to_id.remove(rel);
     }
 
     /// 按相对路径读取云端 fileId（rename 身份核验等命令侧点查）。
@@ -291,6 +300,7 @@ impl SyncEngine {
     /// 从云树与路径索引中同时移除一棵子树（云端删除核验后的内存收敛）。
     pub fn remove_cloud_subtree(&self, root: &str) {
         let mut cloud = self.cloud.lock();
+        cloud.changed();
         let prefix = format!("{root}/");
         cloud
             .tree
@@ -310,6 +320,7 @@ impl SyncEngine {
         verified: &DriveFile,
     ) {
         let mut cloud = self.cloud.lock();
+        cloud.changed();
         let prefix = format!("{old_root}/");
         let stale_paths: Vec<String> = cloud
             .tree
@@ -348,17 +359,9 @@ impl SyncEngine {
 
     /// 更新云树 checkpoint 信任状态。
     pub(super) fn set_cloud_tree_trusted(&self, trusted: bool) {
-        self.cloud.lock().trusted = trusted;
-    }
-
-    /// 在一次锁获取内原子安装完整 checkpoint。
-    fn install_cloud_checkpoint(&self, checkpoint: cloud_tree::CloudTreeCache) {
         let mut cloud = self.cloud.lock();
-        cloud.tree = checkpoint.tree;
-        cloud.path_to_id = checkpoint.path_to_id;
-        cloud.root_folder_id = checkpoint.root_folder_id;
-        cloud.cursor = checkpoint.cursor;
-        cloud.trusted = true;
+        cloud.changed();
+        cloud.trusted = trusted;
     }
 
     /// 返回云盘根目录 ID。
@@ -370,9 +373,10 @@ impl SyncEngine {
     pub(super) async fn load_or_refresh_cloud_tree(&self, mount_dir: &str) -> AppResult<bool> {
         let _activity = self.begin_external_activity()?;
         let abs_dir = crate::core::paths::expand_tilde(mount_dir);
+        let revision = self.cloud.lock().revision;
         let loaded_from_cache = if let Some(cache) = cloud_tree::load_persisted_cloud_tree(&abs_dir)
         {
-            self.install_cloud_checkpoint(cache);
+            self.publish_checkpoint(cache, revision, None)?;
             // 持久化 checkpoint 可供增量重放，但 catch-up 完成前不能驱动破坏性决策。
             self.set_cloud_tree_trusted(false);
             true
@@ -453,6 +457,7 @@ impl SyncEngine {
     async fn build_and_commit_full_checkpoint(&self, abs_dir: &str) -> AppResult<()> {
         let result = async {
             self.ensure_cycle_active()?;
+            let revision = self.cloud.lock().revision;
             let start_cursor = self.start_cursor_source.get_start_cursor().await?;
             self.ensure_cycle_active()?;
             let (mut tree, mut path_to_id, root_folder_id) =
@@ -472,11 +477,7 @@ impl SyncEngine {
                 final_cursor,
             )?;
             self.ensure_cycle_active()?;
-            cloud_tree::persist_cloud_checkpoint(abs_dir, &checkpoint)?;
-            self.last_checkpoint_persist_ms
-                .store(chrono::Utc::now().timestamp_millis(), Ordering::Relaxed);
-            self.ensure_cycle_active()?;
-            self.install_cloud_checkpoint(checkpoint);
+            self.publish_checkpoint(checkpoint, revision, Some(abs_dir))?;
             if let Ok(legacy_cursor) = crate::core::cache_paths::changes_cursor_file(abs_dir) {
                 let _ = std::fs::remove_file(legacy_cursor);
             }
@@ -573,7 +574,10 @@ impl SyncEngine {
     /// 优先增量刷新，必要时 fail-closed 回退全量刷新。
     /// 返回是否确有云端变更被应用（增量按 changes 计数，全量保守视为有变更）。
     async fn try_incremental_or_full_refresh(&self, abs_dir: &str) -> AppResult<bool> {
-        let saved_cursor = self.cloud.lock().cursor.clone();
+        let (saved_cursor, revision) = {
+            let cloud = self.cloud.lock();
+            (cloud.cursor.clone(), cloud.revision)
+        };
         let consecutive = self.incremental_since_full.load(Ordering::Relaxed);
         let force_full = consecutive >= INCREMENTAL_FORCED_FULL_THRESHOLD;
         if force_full {
@@ -624,25 +628,22 @@ impl SyncEngine {
                         self.last_checkpoint_persist_ms.load(Ordering::Relaxed),
                         now_ms,
                     );
-                    if should_persist {
-                        cloud_tree::persist_cloud_checkpoint(abs_dir, &checkpoint)?;
-                        self.last_checkpoint_persist_ms
-                            .store(now_ms, Ordering::Relaxed);
-                    } else {
-                        tracing::debug!(
-                            changed,
-                            cursor_advanced,
-                            "空增量周期合并落盘窗口内，跳过本次 checkpoint 写盘"
-                        );
-                    }
-                    self.ensure_cycle_active()?;
-                    self.install_cloud_checkpoint(checkpoint);
+                    // 从请求 Changes 前开始验证。若中途结算了上传，保留旧游标供下轮重放。
+                    self.publish_checkpoint(
+                        checkpoint,
+                        revision,
+                        should_persist.then_some(abs_dir),
+                    )?;
                     self.incremental_since_full.fetch_add(1, Ordering::Relaxed);
                     Ok::<bool, AppError>(changed)
                 }
                 .await;
                 match incremental {
                     Ok(changed) => return Ok(changed),
+                    Err(AppError::CheckpointSuperseded) if self.cloud_tree_is_trusted() => {
+                        tracing::debug!("刷新期间已有更新，保留当前索引与游标");
+                        return Ok(false);
+                    }
                     Err(error) if error.is_transient() => {
                         // 瞬时网络/token 错误：全量 BFS 同样依赖网络，立即回退大概率再失败
                         // 并浪费一次全量扫描。候选树为克隆、cursor 未推进，活动状态无任何

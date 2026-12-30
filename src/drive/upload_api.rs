@@ -25,6 +25,8 @@ mod protocol;
 mod resumable;
 /// 按文件大小选择上传路径并执行容量预检。
 mod routing;
+/// 持久任务的小文件上传源快照验证。
+mod source;
 
 use std::sync::Arc;
 

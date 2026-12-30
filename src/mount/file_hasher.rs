@@ -69,10 +69,17 @@ pub async fn hash_file(path: &Path) -> std::io::Result<String> {
 }
 
 /// 在阻塞线程中流式读取并计算 SHA256。
-fn hash_file_blocking(path: &Path) -> std::io::Result<String> {
+pub(crate) fn hash_file_blocking(path: &Path) -> std::io::Result<String> {
     use std::io::Read;
 
-    let mut file = std::fs::File::open(path)?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("无法对非普通文件计算内容摘要"));
+    }
     let mut hasher = Sha256::new();
     let mut buffer = vec![0_u8; HASH_BUFFER_BYTES];
     loop {

@@ -35,6 +35,24 @@ impl TaskRunner {
             .operation_kind()
             .map_err(transition_error)?
             .ok_or_else(|| AppError::generic("任务缺少 operation"))?;
+        // 版本失效不消耗重试预算，也不能标记内容同步失败。下轮只接受新的传输意图。
+        if matches!(error, AppError::RemoteVersionChanged { .. })
+            && matches!(
+                operation,
+                TransferOperation::Download | TransferOperation::DownloadUpdate
+            )
+        {
+            self.transition_failure(
+                running,
+                TransferState::RestartRequired,
+                TransferErrorKind::RemoteChanged,
+                "云端版本已改变，等待刷新后重新规划。",
+            )?;
+            return Ok(TaskExecutionOutcome {
+                cloud_file: None,
+                disposition: TaskDisposition::RestartRequired,
+            });
+        }
         // 本轮消耗的尝试次数（用于抖动与预算判定，尚未加一）。
         let attempt_before = running.attempt_count.max(0) as u32;
         let classified = classify_transfer_error(

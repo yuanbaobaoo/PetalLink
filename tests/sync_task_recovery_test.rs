@@ -1200,3 +1200,124 @@ fn download_does_not_replace_pending_upload() {
         .unwrap();
     assert_eq!(direction, UPLOAD_DIRECTION);
 }
+
+/// 每个线程使用独立连接模拟两个进程同时规划同一文件，所有入队者只能观察到同一个任务。
+#[test]
+fn concurrent_connections_admit_exactly_one_intent() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, path) = create_local_source(&temp);
+    let database = temp.path().join("state.db");
+    let db = open_database(&database);
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let mut workers = Vec::new();
+    for _ in 0..8 {
+        let connection = Connection::open(&database).unwrap();
+        let runner =
+            recovered_download_runner(Arc::new(Mutex::new(connection)), root.clone(), true);
+        let task = pending_create_task(&path);
+        let start = barrier.clone();
+        workers.push(std::thread::spawn(move || {
+            start.wait();
+            runner.enqueue(task).unwrap().task_id
+        }));
+    }
+    let ids = workers
+        .into_iter()
+        .map(|w| w.join().unwrap())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(ids.len(), 1);
+    let count: i64 = db
+        .lock()
+        .query_row("SELECT count(*) FROM transfer_queue", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+/// 更新下载只拥有旧目标，用户已移动整棵子树时必须释放旧路径而不重建目录。
+#[tokio::test]
+async fn moved_parent_is_not_recreated_by_an_old_download_or_upload() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, path) = create_local_source(&temp);
+    let db = open_database(&temp.path().join("state.db"));
+    let runner = recovered_download_runner(db.clone(), root.clone(), true);
+    let mut task = pending_create_task(&path);
+    let old_parent = path.parent().unwrap();
+    let new_parent = root.join("新资料");
+    std::fs::rename(old_parent, &new_parent).unwrap();
+    for operation in [TransferOperation::Create, TransferOperation::DownloadUpdate] {
+        if operation == TransferOperation::DownloadUpdate {
+            task.direction = 3;
+            task.file_id = Some(FILE_ID.into());
+            task.expected_cloud_edited_time = Some(2_000);
+            task.operation = Some(operation.into());
+        }
+        let id = insert_task(&db.lock(), &task);
+        assert_eq!(
+            runner.run_prepared(id, true).await.unwrap().disposition,
+            TaskDisposition::RestartRequired
+        );
+        assert!(!old_parent.exists());
+        assert_eq!(
+            std::fs::read(new_parent.join(FILE_NAME)).unwrap(),
+            FILE_CONTENT
+        );
+    }
+}
+
+/// 下载失效后只允许新的远端版本重规划，原任务不得进入失败屏障或自动重放循环。
+#[tokio::test]
+async fn expired_download_waits_for_new_intent_without_poisoning_baseline() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, path) = create_local_source(&temp);
+    let db = open_database(&temp.path().join("state.db"));
+    insert_sync_baseline(&db.lock(), RELATIVE_PATH);
+    let mut task = pending_create_task(&path);
+    task.direction = 3;
+    task.operation = Some(TransferOperation::DownloadUpdate.into());
+    task.file_id = Some(FILE_ID.into());
+    task.expected_cloud_edited_time = Some(3_000);
+    db.lock()
+        .execute("UPDATE sync_items SET local_mtime=?1", [task.source_mtime])
+        .unwrap();
+    let runner = TaskRunner::new_with_clock(
+        db.clone(),
+        root,
+        Arc::new(FailingOperations {
+            error: AppError::RemoteVersionChanged {
+                message: "模拟云端版本在下载前更新".into(),
+            },
+        }),
+        Arc::new(|| true),
+        Arc::new(|| Ok(())),
+        None,
+        Arc::new(|| NOW_MS),
+    );
+    let id = runner.enqueue(task.clone()).unwrap().task_id;
+    assert_eq!(
+        runner.run_prepared(id, true).await.unwrap().disposition,
+        TaskDisposition::RestartRequired
+    );
+    let kind: i32 = db
+        .lock()
+        .query_row(
+            "SELECT error_kind FROM transfer_queue WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kind, i32::from(TransferErrorKind::RemoteChanged));
+    assert_eq!(
+        runner.enqueue(task.clone()).unwrap().disposition,
+        TaskDisposition::BlockedByActiveIntent
+    );
+    let status: i32 = db
+        .lock()
+        .query_row("SELECT status FROM sync_items", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(status, 0);
+    task.expected_cloud_edited_time = Some(4_000);
+    let fresh = runner.enqueue(task).unwrap();
+    assert_eq!(fresh.task_id, id);
+    assert_eq!(fresh.disposition, TaskDisposition::Pending);
+    assert_eq!(std::fs::read(path).unwrap(), FILE_CONTENT);
+}

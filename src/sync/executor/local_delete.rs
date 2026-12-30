@@ -24,6 +24,21 @@ pub(crate) fn verify_local_delete_snapshot(
         )));
     }
 
+    // 孤儿占位符没有远端删除证明，只允许清理仍无基线、仍为占位符的原路径。
+    if allow_orphan_placeholder {
+        if !baselines.contains_key(relative_path)
+            && metadata.is_file()
+            && crate::mount::manager::is_placeholder_file(path)
+        {
+            return Ok(());
+        }
+        return Err(AppError::generic("孤儿占位路径已被重新使用，保留本地内容"));
+    }
+    // 目录递归检查也核实各子项的已有身份，避免同名、同大小、同时间戳的替换被误删。
+    if let Some(base) = baselines.get(relative_path) {
+        crate::sync::download_guard::check_owner(path, &base.file_id)?;
+    }
+
     if metadata.is_dir() {
         let baseline = baselines
             .get(relative_path)
@@ -61,9 +76,6 @@ pub(crate) fn verify_local_delete_snapshot(
         )));
     }
     if crate::mount::manager::is_placeholder_file(path) {
-        if allow_orphan_placeholder {
-            return Ok(());
-        }
         let baseline = baselines
             .get(relative_path)
             .ok_or_else(|| AppError::generic(format!("占位符不在同步基线中：{relative_path}")))?;
@@ -90,6 +102,18 @@ pub(crate) fn verify_local_delete_snapshot(
 }
 
 impl SyncExecutor {
+    /// 所有会移除本地原件的远端删除分支都要求相同的实时证明。
+    pub(super) async fn confirm_remote_absence(&self, file_id: &str) -> Result<(), String> {
+        if file_id.is_empty() || file_id.starts_with(repository::PENDING_FILE_ID_PREFIX) {
+            return Err("缺少可核验的远端身份，保留本地内容".into());
+        }
+        match self.files_api.verify_deleted(file_id).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("云端文件仍存在，取消本地删除并等待重新规划".into()),
+            Err(error) => Err(format!("无法确认云端已删除，保留本地内容：{error}")),
+        }
+    }
+
     /// 仅在本地内容仍匹配持久基线时执行递归删除。
     pub(super) async fn do_delete_from_local(&self, action: &SyncAction) -> ActionResult {
         // 缺少本地路径表示仅清理数据库，不需要文件系统副作用。
@@ -145,6 +169,11 @@ impl SyncExecutor {
             None => return fail("同步数据库未初始化，拒绝删除本地内容".into(), false),
         };
 
+        // 远端证明必须对应规划时的身份，不能用旧 ID 的回收状态删除后来复用路径的文件。
+        if action.file_id.as_deref() != baselines.get(rel).map(|item| item.file_id.as_str()) {
+            return fail("待删除路径的身份已改变，等待重新规划".into(), true);
+        }
+
         // 第一次本地快照校验发生在远端证明之前。
         let mut path_exists = match std::fs::symlink_metadata(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
@@ -162,17 +191,8 @@ impl SyncExecutor {
 
         // 远端删除证明尽量贴近不可逆的本地删除动作。
         if let Some(file_id) = action.file_id.as_deref() {
-            if file_id.starts_with(repository::PENDING_FILE_ID_PREFIX) {
-                return fail("待上传记录没有可核验的远端删除事实".into(), true);
-            }
-            match self.files_api.verify_deleted(file_id).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    return fail("云端文件仍存在，取消本地删除并等待重新规划".into(), true)
-                }
-                Err(error) => {
-                    return fail(format!("无法确认云端已删除，保留本地内容：{error}"), true)
-                }
+            if let Err(reason) = self.confirm_remote_absence(file_id).await {
+                return fail(reason, true);
             }
         }
 

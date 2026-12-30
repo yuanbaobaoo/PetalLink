@@ -90,8 +90,14 @@ impl TaskRunner {
                     return Err(PreflightFailure::validation("子目录上传缺少 parentId"));
                 }
                 // 执行前快照必须仍与规划时一致，避免上传用户刚修改的内容。
-                let metadata = std::fs::metadata(local_path)
-                    .map_err(|_| PreflightFailure::validation("本地上传源不存在"))?;
+                // 改名或原子替换会让旧源路径消失，交给规划器识别新路径；权限等错误仍需显式处理。
+                let metadata = std::fs::symlink_metadata(local_path).map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::NotFound {
+                        PreflightFailure::local_changed("本地上传源路径已变化，需要重新规划")
+                    } else {
+                        PreflightFailure::validation(format!("本地上传源不可访问：{error}"))
+                    }
+                })?;
                 if !metadata.is_file() {
                     return Err(PreflightFailure::validation("本地上传源不是普通文件"));
                 }
@@ -118,7 +124,7 @@ impl TaskRunner {
                     return Err(PreflightFailure::validation("下载任务缺少云端版本"));
                 }
                 // 先验证父目录边界，再判断目标是否仍为空占位符。
-                self.ensure_download_parent(local_path)?;
+                self.ensure_download_parent(local_path, operation)?;
                 match std::fs::symlink_metadata(local_path) {
                     Ok(metadata) if metadata.is_dir() => {
                         return Err(PreflightFailure::validation("下载目标不能是目录"));
@@ -152,7 +158,7 @@ impl TaskRunner {
                     return Err(PreflightFailure::validation("更新下载缺少云端版本"));
                 }
                 // 更新下载必须保留规划时的目标快照，防止覆盖本地新修改。
-                self.ensure_download_parent(local_path)?;
+                self.ensure_download_parent(local_path, operation)?;
                 let metadata = std::fs::symlink_metadata(local_path).map_err(|_| {
                     PreflightFailure::local_changed("更新下载目标已不存在，需要重新规划")
                 })?;
@@ -180,8 +186,16 @@ impl TaskRunner {
                     local_path,
                     task.source_mtime.unwrap_or_default(),
                     metadata.len() as i64,
+                    task.expected_cloud_edited_time,
                 )
-                .map_err(|error| PreflightFailure::local_changed(error.to_string()))?;
+                .map_err(|error| match error {
+                    crate::error::AppError::RemoteVersionChanged { message } => PreflightFailure {
+                        target: TransferState::RestartRequired,
+                        kind: TransferErrorKind::RemoteChanged,
+                        message,
+                    },
+                    other => PreflightFailure::local_changed(other.to_string()),
+                })?;
             }
             _ => {
                 return Err(PreflightFailure::validation(
@@ -193,7 +207,11 @@ impl TaskRunner {
     }
 
     /// 校验并按需创建下载目标父目录。
-    fn ensure_download_parent(&self, local_path: &Path) -> Result<(), PreflightFailure> {
+    fn ensure_download_parent(
+        &self,
+        local_path: &Path,
+        operation: TransferOperation,
+    ) -> Result<(), PreflightFailure> {
         // canonical root 是后续逐级检查不可越过的安全边界。
         let parent = local_path
             .parent()
@@ -222,6 +240,12 @@ impl TaskRunner {
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    // 更新下载必须依附原文件。父目录一旦移走，旧任务不得创建同名空目录。
+                    if operation == TransferOperation::DownloadUpdate {
+                        return Err(PreflightFailure::local_changed(
+                            "更新下载的父目录已移动，需要重新规划",
+                        ));
+                    }
                     std::fs::create_dir(&current).map_err(|error| {
                         PreflightFailure::validation(format!("创建下载父目录失败：{error}"))
                     })?;
